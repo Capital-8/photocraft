@@ -513,6 +513,8 @@ pub struct Tools {
     /// The size and angle readouts beside the pointer while a marquee or crop frame is drawn,
     /// resized or turned (off: none).
     pub show_transformation_values: bool,
+    /// Show the transform box's reference point, also controlled by its options-bar checkbox.
+    pub show_reference_point: bool,
     /// Move tool with Auto-Select: outline the layer a click would pick under the pointer.
     pub show_highlight_on_rollover: bool,
     pub overscroll: bool,
@@ -546,6 +548,7 @@ impl Default for Tools {
             vary_round_brush_hardness_on_hud: true,
             snap_vector_tools_and_transforms_to_pixel_grid: true,
             show_transformation_values: true,
+            show_reference_point: false,
             show_highlight_on_rollover: true,
             overscroll: true,
             double_click_layer_mask_launches_select_and_mask: true,
@@ -1189,8 +1192,12 @@ pub struct RawDefaults {
     pub demosaic: RawDemosaic,
     /// Keep a raw file's develop settings in a sidecar (`IMG_0001.xmp` beside `IMG_0001.CR2`),
     /// as Camera Raw's "Save image settings in: Sidecar .xmp files"; the sidecar is read again
-    /// when the file is next opened. Off reads sidecars but never writes one.
+    /// when the file is next opened. Off disables automatic writes.
     pub write_xmp_sidecars: bool,
+    /// Ignore adjacent XMP sidecars when opening raws. Kept separate from
+    /// `write_xmp_sidecars` so older clients can continue to use that preference: setting it
+    /// selects the historical sidecar/read-only behavior and clears this flag.
+    pub ignore_xmp_sidecars: bool,
 }
 
 impl RawDefaults {
@@ -1276,6 +1283,7 @@ impl Default for RawDefaults {
             open_in_camera_raw: true,
             demosaic: RawDemosaic::Ahd,
             write_xmp_sidecars: true,
+            ignore_xmp_sidecars: false,
         }
     }
 }
@@ -1710,6 +1718,8 @@ pub struct Preferences {
     /// targets that differ from their defaults, saved as the user toggles them and restored at
     /// launch, as Photoshop keeps them between sessions (#3762). JSON owned by the shell.
     pub view_extras: Value,
+    /// View › Show › Artboard Names, remembered across documents and sessions.
+    pub artboard_names_hidden: bool,
     /// Recently Used Colors (`"#rrggbb"`, newest first), shown by the shape Fill and Stroke
     /// popovers and kept between sessions as in Photoshop. Owned by the shell.
     pub recent_colors: Vec<String>,

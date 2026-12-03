@@ -163,6 +163,7 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
         "unitsAndRulers.showRulers",
         "performance.useGpu",
         "performance.gpuBackend",
+        "rawDefaults.ignoreXmpSidecars",
     ] {
         tweak(&mut rules, path, |r| r.hidden());
     }
@@ -199,6 +200,7 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     for path in ["interface.appearanceMode", "performance.renderingMode", "performance.memoryUsageMb", "performance.memoryUsagePercent"] {
         tweak(&mut rules, path, |r| r.custom_rows());
     }
+    tweak(&mut rules, "rawDefaults.writeXmpSidecars", |r| r.custom_rows());
     // The favourite fonts are the user's library, not a Type setting.
     tweak(&mut rules, "type.favoriteFonts", |r| r.keep_on_reset());
 
@@ -249,6 +251,7 @@ fn label_override(key: &str) -> Option<&'static str> {
         "notificationDurationSeconds" => "Notification Duration (seconds)",
         "bundleNudges" => "Bundle Arrow-Key Nudges",
         "nudgeBundlePauseMs" => "Nudge Bundle Pause (ms)",
+        "showReferencePoint" => "Show Reference Point when using Transform",
         "doNotAppendCopy" => "Do not append \"copy\" to filename when saving a copy",
         "pcraftFullComposite" => "Save Full-Size Composite in .pcraft Files",
         "generatorEnabled" => "Enable Generator",
@@ -257,7 +260,7 @@ fn label_override(key: &str) -> Option<&'static str> {
         "gpuMemoryMb" => "GPU Memory (MB, 0 = Automatic)",
         "openInCameraRaw" => "Open in RAW Develop",
         "openAsSmartObject" => "Open as Smart Object",
-        "writeXmpSidecars" => "Write XMP sidecars",
+        "writeXmpSidecars" => "Sidecars",
         _ => return None,
     })
 }
