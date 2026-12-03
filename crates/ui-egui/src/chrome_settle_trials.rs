@@ -359,3 +359,23 @@ fn an_opacity_change_replays_the_properties_transform_section() {
     h.run_steps(1);
     assert!(views_ran(&h, "TransformBody<") > 0, "a move runs the Transform section");
 }
+
+/// A command that changes no align action's state (a layer's opacity) replays the align bar, in the options bar and in
+/// the Properties panel, while both run; selecting three layers, which enables the distribute actions, runs it.
+#[test]
+fn an_opacity_change_replays_the_align_bar() {
+    let mut h = harness();
+    for _ in 0..3 {
+        h.state_mut().run("layer.duplicate", json!({})).unwrap();
+    }
+    h.run_steps(4);
+    h.state_mut().run("layer.setProps", json!({"opacity": 0.5})).unwrap();
+    h.run_steps(1);
+    assert!(slot_views(&h, ShellSlot::Options).0 > 0, "an opacity change runs the options bar");
+    assert_eq!(views_ran(&h, "align_bar::BarKey"), 0, "the align bar replays: no action's state changed");
+    assert!(views(&h, "align_bar::BarKey", MemoRun::Replayed) >= 1, "the replayed align bar still shows");
+    h.state_mut().run("select.allLayers", json!({})).unwrap();
+    assert_eq!(h.state().session.active().map(|st| st.selected_layers().len()), Some(3), "the three copies are selected");
+    h.run_steps(1);
+    assert!(views_ran(&h, "align_bar::BarKey") > 0, "three selected layers enable the distribute actions and run the bar");
+}
