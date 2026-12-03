@@ -520,7 +520,7 @@ fn global_cmd_shift_keys_still_work_outside_type_editing() {
     assert!(!char_style(&h, id, 0).faux_italic && char_style(&h, id, 0).caps == photocraft_doc::text::Caps::Normal);
 }
 
-/// ⌥↑/↓ leading (2 pt, 10 with ⌘), ⇧⌥↑/↓ baseline shift and ⌥←/→ tracking over a selection
+/// ⌥↑/↓ leading (1 pt, 5 with ⌘), ⇧⌥↑/↓ baseline shift and ⌥←/→ tracking over a selection
 /// (20, 100 with ⌘): the presses share the typing session's one history step (#17904), each from
 /// the character's own value, the selection kept.
 #[test]
@@ -533,17 +533,17 @@ fn type_tool_format_keys_step_leading_baseline_and_tracking() {
         h.key_press_modifiers(m, k);
         h.run_steps(2);
     };
-    // Auto leading is 120% of 10 pt: ⌥↓ makes it 14.
+    // Auto leading is 120% of 10 pt: ⌥↓ makes it 13.
     press(&mut h, Modifiers::ALT, Key::ArrowDown);
-    assert_eq!(char_style(&h, id, 0).leading_pt, Some(14.0));
+    assert_eq!(char_style(&h, id, 0).leading_pt, Some(13.0));
     press(&mut h, Modifiers::ALT, Key::ArrowUp);
     assert_eq!(char_style(&h, id, 4).leading_pt, Some(12.0));
     press(&mut h, Modifiers::ALT | Modifiers::COMMAND, Key::ArrowDown);
-    assert_eq!(char_style(&h, id, 0).leading_pt, Some(22.0));
+    assert_eq!(char_style(&h, id, 0).leading_pt, Some(17.0));
     press(&mut h, Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp);
-    assert_eq!(char_style(&h, id, 0).baseline_shift_pt, 2.0);
+    assert_eq!(char_style(&h, id, 0).baseline_shift_pt, 1.0);
     press(&mut h, Modifiers::ALT | Modifiers::SHIFT | Modifiers::COMMAND, Key::ArrowDown);
-    assert_eq!(char_style(&h, id, 0).baseline_shift_pt, -8.0);
+    assert_eq!(char_style(&h, id, 0).baseline_shift_pt, -4.0);
     press(&mut h, Modifiers::ALT, Key::ArrowRight);
     assert_eq!(char_style(&h, id, 0).tracking, 20.0);
     press(&mut h, Modifiers::ALT | Modifiers::COMMAND, Key::ArrowLeft);
