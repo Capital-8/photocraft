@@ -255,18 +255,7 @@ pub(crate) fn render_lab_with<A: crate::BufferAlloc + Sync>(doc: &Document, rect
         }
         Ok(())
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use rayon::prelude::*;
-        let chunk_len = w.saturating_mul(rows).min(out.px.len()).max(1);
-        out.px.par_chunks_mut(chunk_len).enumerate().try_for_each(|(i, px)| band(i, px))?;
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let chunk_len = w.saturating_mul(rows).min(out.px.len()).max(1);
-        for (i, px) in out.px.chunks_mut(chunk_len).enumerate() {
-            band(i, px)?;
-        }
-    }
+    let chunk_len = w.saturating_mul(rows).min(out.px.len()).max(1);
+    crate::par::try_for_each_chunk(&mut out.px, chunk_len, band)?;
     Ok(Some(out))
 }
