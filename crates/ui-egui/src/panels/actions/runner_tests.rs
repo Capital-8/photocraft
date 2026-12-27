@@ -2277,6 +2277,47 @@ fn deferred_tool_preset_leaves_its_next_brush_step_live_after_a_step_by_step_edi
 }
 
 #[test]
+fn deferred_duplicate_tool_preset_matches_the_recorded_occurrence() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
+    app.run("actions.setPlayback", json!({"performance": "step", "seconds": 1, "singleState": true})).unwrap();
+    app.ui.tool = Tool::Brush;
+    app.ui.brush_tool = Tool::Brush;
+    app.ui.tool_brushes.push((Tool::Eraser, photocraft_engine::BrushSettings { size: 12.0, ..Default::default() }));
+    app.session.tools.tool_presets.push((format!("{:?}", Tool::Eraser), "Chalk".into(), 0));
+    use photocraft_engine::presets::{PresetsExt, tools::ToolPreset};
+    for size in [31.0, 73.0] {
+        app.session.presets_mut().tool_presets.push(ToolPreset {
+            name: "Shared Eraser".into(),
+            tool: "eraser".into(),
+            options: json!({"brush": {"size": size}}),
+        });
+    }
+    app.run("tools.setBrush", json!({"brush": {"size": 12.0}})).unwrap();
+    add_action(
+        &mut app,
+        new_action(
+            "Second eraser preset then brush",
+            vec![
+                ("tool.presets.select".into(), json!({"preset": "Shared Eraser", "occurrence": 1, "deferBrush": true})),
+                ("tools.setBrush".into(), json!({"brush": {"size": 73.0}})),
+            ],
+        ),
+    );
+
+    let first = play(&mut app, &json!({"action": "Second eraser preset then brush"})).unwrap();
+    assert_eq!(first["ran"], 1, "the duplicate preset selection is shown before its brush step: {first}");
+    assert!(first.get("failed").is_none(), "{first}");
+    assert_eq!(app.ui.tool, Tool::Eraser);
+    assert_eq!(app.session.tools.brush.size, 12.0, "the matching second occurrence defers its brush patch");
+
+    app.paused_playbacks.timer.as_mut().expect("Step by Step waits before the brush step").due = web_time::Instant::now();
+    let ctx = app.ctx().clone();
+    ctx.run_ui(Default::default(), |ui| playback::tick(&mut app, ui.ctx())).drop_without_applying_deltas();
+    assert_eq!(app.session.tools.brush.size, 73.0, "the recorded brush step applies the selected duplicate's patch");
+}
+
+#[test]
 fn a_nested_action_keeps_the_typed_path_refusal_in_headless_and_shell_reports() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     add_action(&mut app, new_action("Child", vec![("file.open".into(), json!({"path": "blocked.png"}))]));
@@ -2603,6 +2644,35 @@ fn a_recorded_artboard_from_layers_step_keeps_its_background_through_its_editor(
     let stored = &app.session.actions().list.actions()[0].steps[0].params;
     assert_eq!((stored["background"].as_str(), stored["color"].as_str()), (Some("custom"), Some("#00ff00")), "Record Again keeps the stored step's values");
     assert_eq!(only_artboard_background(&app), green, "Record Again makes the custom artboard");
+}
+
+/// Warp Text's editor has no row for `removeFauxBold`: the recorded value travels with it, except when its answer is
+/// Style None, which keeps Faux Bold as in the menu's dialog (#32432).
+#[test]
+fn a_recorded_warp_text_step_keeps_faux_bold_when_its_editor_answers_style_none() {
+    for (style, record) in [("arc", false), ("arc", true), ("none", false), ("none", true)] {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run("type.create", json!({"x": 10, "y": 60, "text": "Warp", "size": 24})).unwrap();
+        app.run("type.setStyle", json!({"fauxBold": true})).unwrap();
+        let mut action = new_action("Warp", vec![("type.warpText".into(), json!({"style": "arc", "removeFauxBold": true}))]);
+        action.dialogs.insert(0);
+        add_action(&mut app, action);
+
+        let dialog = if record {
+            record_again::open(&mut app, 0, 0).unwrap()["dialog"].as_u64().unwrap()
+        } else {
+            play(&mut app, &json!({"action": "Warp"})).unwrap()["paused"]["dialog"].as_u64().unwrap()
+        };
+        set_field(&mut app, dialog, "style", json!(style)).unwrap();
+        answer_ok(&mut app, dialog).unwrap();
+        let faux_bold = crate::type_tool::target_text(&app).unwrap().char_runs().iter().all(|run| run.style.faux_bold);
+        assert_eq!(faux_bold, style == "none", "{style}, record again {record}");
+        if record {
+            let stored = &app.session.actions().list.actions()[0].steps[0].params;
+            assert_eq!(stored.get("removeFauxBold").is_some(), style != "none", "{style}");
+        }
+    }
 }
 
 /// A Conditional Mode Change step dialog of a paused action converts the document on OK. When the action was edited

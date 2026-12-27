@@ -105,6 +105,8 @@ fn layers_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         .no_matches_message(tl!("No layers match the filter."))
         .document(st.doc.id)
         .hover_tint(tint)
+        // Tab in the name field selects the layer it moves to and passes hidden ones (#28444).
+        .rename_tab_selects(true)
         // Shift+Enter and Ctrl+Enter do nothing in the name field, as in the reference application (#28443).
         .rename_plain_enter(true)
         // The Down arrow does nothing in the name field, as in the reference application (#28445).
@@ -482,6 +484,10 @@ mod background_lock_hint_tests;
 mod shape_transform_greyed_tests;
 
 #[cfg(test)]
+#[path = "layers_rename_context_menu_tests.rs"]
+mod rename_context_menu_tests;
+
+#[cfg(test)]
 #[path = "layers_transform_greyed_after_change_tests.rs"]
 mod transform_greyed_after_change_tests;
 
@@ -512,6 +518,10 @@ mod rename_tab_click_tests;
 #[cfg(test)]
 #[path = "layers_remove_wait_paint_tests.rs"]
 mod remove_wait_paint_tests;
+
+#[cfg(test)]
+#[path = "layers_rename_tab_order_tests.rs"]
+mod rename_tab_order_tests;
 
 #[cfg(test)]
 #[path = "layers_rename_collapsed_group_tests.rs"]

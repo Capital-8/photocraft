@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use photocraft_doc::text::{AntiAlias, FontFeature, Orientation, ParagraphRun, TextAlign, TextShape, TextWarp};
+use photocraft_doc::text::{AntiAlias, FontFeature, Orientation, ParagraphRun, ParagraphStyle, TextAlign, TextShape, TextWarp};
 use photocraft_doc::text_styles::{CharacterStyleDef, ParagraphStyleDef};
 use photocraft_doc::vector::{Knot, Path, PathOp, Subpath};
 use photocraft_doc::{Affine, Document, Fill, Layer, LayerContent, LayerId, ShapeLayer, TextLayer, TextStyles};
@@ -22,7 +22,7 @@ use crate::commands::{CommandSpec, explicit_layer, layer_param};
 use crate::preset_store::PresetStoreExt;
 use crate::type_cmds::{
     apply_char_props, check_text_unlocked, format_targets, has_format_target, is_auto_named, is_restored_provisional, layer_name, refresh_at, replace_text,
-    style_range, typed_name, with_text_targets,
+    style_paragraphs, style_range, typed_name, with_text_targets,
 };
 use crate::{EngineError, Result, Session};
 
@@ -303,8 +303,8 @@ fn set_aa(s: &mut Session, p: &Value, aa: AntiAlias) -> Result<Value> {
         AntiAlias::Crisp => "Anti Alias Crisp",
         AntiAlias::Strong => "Anti Alias Strong",
         AntiAlias::Smooth => "Anti Alias Smooth",
-        AntiAlias::WindowsLcd => "Anti Alias Windows LCD",
-        AntiAlias::Windows => "Anti Alias Windows",
+        AntiAlias::WindowsLcd => "Anti Alias System",
+        AntiAlias::Windows => "Anti Alias System Gray",
     };
     with_text_targets(s, p, label, |t, _| {
         t.antialias = aa;
@@ -949,8 +949,14 @@ fn warp_text(s: &mut Session, p: &Value) -> Result<Value> {
         horizontal: p.get("orientation").and_then(Value::as_str) != Some("vertical"),
     });
     let out = json!({"warp": warp});
+    let remove_faux_bold = p.get("removeFauxBold").and_then(Value::as_bool) == Some(true);
     with_text_targets(s, p, "Warp Text", |t, _| {
         t.warp = warp.clone();
+        if remove_faux_bold {
+            for run in &mut t.runs {
+                run.style.faux_bold = false;
+            }
+        }
         Ok(())
     })?;
     Ok(out)
@@ -1253,10 +1259,18 @@ fn set_japanese_form(s: &mut Session, p: &Value, form: JapaneseForm) -> Result<V
 }
 
 fn toggle_opentype(s: &mut Session, p: &Value, tag: &'static str) -> Result<Value> {
-    // The toggle direction follows the style where the edit starts.
-    let (t, start_char) = representative_start(s, p)?;
-    let cur = t.is_some_and(|t| feature_on_at(t, start_char, tag));
-    let on = p.get("on").and_then(Value::as_bool).unwrap_or(!cur);
+    let on = if let Some(on) = p.get("on").and_then(Value::as_bool) {
+        on
+    } else if matches!(tag, "liga" | "calt" | "dlig" | "swsh" | "onum" | "salt" | "titl" | "ornm" | "ordn" | "frac")
+        && (p.get("range").is_none() || (p.get("layers").is_some() && p.get("layer").is_none()))
+    {
+        // A mixed layer selection turns on. Each whole layer votes with its first character.
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        format_targets(s, p)?.into_iter().any(|id| matches!(doc.layer(id).map(|l| &l.content), Some(LayerContent::Text(t)) if !feature_on_at(t, 0, tag)))
+    } else {
+        let (t, start_char) = representative_start(s, p)?;
+        !t.is_some_and(|t| feature_on_at(t, start_char, tag))
+    };
     with_opentype_targets(s, p, |t, (a, b)| {
         style_range(t, a.min(b), a.max(b), &|st| set_feature(st, tag, on));
         Ok(())
@@ -1965,6 +1979,29 @@ fn reset_character(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layers": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "size": size, "antialias": aa_name(AntiAlias::Sharp)}))
 }
 
+// ---------- Reset Paragraph ----------
+
+/// Reset Paragraph (#31471): every paragraph setting of the targeted type layers back to its
+/// default, or of the paragraphs `range` touches. Character settings stay. The applied paragraph
+/// style and the auto leading percentage stay too: the reference application was not measured there.
+fn reset_paragraph(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = with_text_targets(s, p, "Clear Paragraph Overrides", |t, (a, b)| {
+        style_paragraphs(t, a, b, &|st| {
+            *st = ParagraphStyle { auto_leading: st.auto_leading, style_sheet: st.style_sheet, ..Default::default() };
+        });
+        Ok(())
+    })?;
+    Ok(json!({"layers": ids.iter().map(|id| id.0).collect::<Vec<_>>()}))
+}
+
+/// The precondition of Reset Paragraph for a call that lists its `"layers"`: judged on those layers, which are the
+/// ones the command writes, not on the selection. A call naming one `"layer"` is judged with that layer active
+/// (`explicit_layer_enabled`). `None` for other commands and calls.
+pub(crate) fn reset_paragraph_enabled_with(id: &str, s: &Session, p: &Value) -> Option<std::result::Result<(), String>> {
+    (id == "type.resetParagraph" && p.get("layers").is_some_and(|l| !l.is_null()) && p.get("layer").is_none())
+        .then(|| format_targets(s, p).map(|_| ()).map_err(|e| e.to_string()))
+}
+
 // ---------- registry ----------
 
 /// Registers extra type commands including path attachment, detachment, rasterization, and path placement.
@@ -2105,7 +2142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "type.warpText",
             "Warp Text…",
             &["Type"],
-            r##"{"layer":id? or "layers":[id,…]? (default selected Type layers),"range":[startChar,endChar]? (an inline edit's selection; the warp applies to the whole layer),"style":"none|arc|arcLower|arcUpper|arch|bulge|shellLower|shellUpper|flag|wave|fish|rise|fisheye|inflate|squeeze|twist"="arc","orientation":"horizontal|vertical"="horizontal","bend":-100..100=50,"horizontalDistortion":-100..100=0,"verticalDistortion":-100..100=0}"##,
+            r##"{"layer":id? or "layers":[id,…]? (default selected Type layers),"range":[startChar,endChar]? (an inline edit's selection; the warp applies to the whole layer),"style":"none|arc|arcLower|arcUpper|arch|bulge|shellLower|shellUpper|flag|wave|fish|rise|fisheye|inflate|squeeze|twist"="arc","orientation":"horizontal|vertical"="horizontal","bend":-100..100=50,"horizontalDistortion":-100..100=0,"verticalDistortion":-100..100=0,"removeFauxBold":bool=false (also turns Faux Bold off for the whole text, in the same step)}"##,
             has_format_target,
             warp_text
         ),
@@ -2174,6 +2211,14 @@ pub fn specs() -> Vec<CommandSpec> {
             has_format_target,
             reset_character
         ),
+        spec!(
+            "type.resetParagraph",
+            "Reset Paragraph",
+            &[],
+            r##"{"layer":id? or "layers":[id,…]? (default selected Type layers),"range":[startChar,endChar]? (single layer; the paragraphs it touches, an empty range the caret's; default all)} (alignment, indents, spaces, direction, hyphenation and list back to their defaults; the paragraph style, the auto leading percentage and every character setting stay)"##,
+            has_format_target,
+            reset_paragraph
+        ),
     ];
     all.extend(sets);
     all
@@ -2186,6 +2231,10 @@ mod type_work_path_selection_tests;
 #[cfg(test)]
 #[path = "type_convert_paragraph_box_tests.rs"]
 mod type_convert_paragraph_box_tests;
+
+#[cfg(test)]
+#[path = "warp_text_faux_bold_tests.rs"]
+mod warp_text_faux_bold_tests;
 
 #[cfg(test)]
 #[path = "type_convert_locked_layer_tests.rs"]
@@ -2218,6 +2267,10 @@ mod type_convert_decoration_tests;
 #[cfg(test)]
 #[path = "type_reset_character_tests.rs"]
 mod type_reset_character_tests;
+
+#[cfg(test)]
+#[path = "type_reset_paragraph_tests.rs"]
+mod type_reset_paragraph_tests;
 
 #[cfg(test)]
 #[path = "type_opentype_justification_alternates_tests.rs"]
@@ -2277,3 +2330,7 @@ mod font_download;
 #[cfg(test)]
 #[path = "type_missing_fonts_download_tests.rs"]
 mod missing_fonts_download_tests;
+
+#[cfg(test)]
+#[path = "type_opentype_mixed_toggle_tests.rs"]
+mod type_opentype_mixed_toggle_tests;
