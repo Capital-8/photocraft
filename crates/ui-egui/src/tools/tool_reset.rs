@@ -258,6 +258,9 @@ pub fn reset_options(o: &mut ToolOptions, tool: Tool) {
     // size unit, which Reset Tool never touched: relative position and interpolation go back
     // here, and reset_tool handles the shared visibility preference.
     let transform_before = (tool == Tool::Move).then(|| o.transform.clone());
+    // The round trip clears what serde skips. Path Selection keeps the Adjustment Brush's followed
+    // adjustment, as it did while Reset Tool rebuilt none of its options (#13272).
+    let followed = o.adjustment_brush_followed;
     for k in keys.iter().filter(|k| !kept.contains(k)) {
         if let Some(v) = d.get(*k) {
             cur.insert((*k).to_string(), v.clone());
@@ -265,6 +268,9 @@ pub fn reset_options(o: &mut ToolOptions, tool: Tool) {
     }
     if let Ok(n) = serde_json::from_value(Value::Object(cur)) {
         *o = n;
+    }
+    if tool == Tool::PathSelection {
+        o.adjustment_brush_followed = followed;
     }
     if let Some(before) = transform_before {
         o.transform.legacy = before.legacy;
@@ -319,6 +325,10 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         // Its stored name; [`ToolOptions::anti_alias`] says why.
         (anti_alias) => {
             "shared_anti_alias"
+        };
+        // Blur's, by its stored name; [`ToolOptions::strength`] says why.
+        (strength) => {
+            "blur_strength"
         };
         ($f:ident) => {
             stringify!($f)
@@ -422,14 +432,14 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         Tool::CloneStamp => reset!(clone_aligned, clone_sample),
         Tool::ArtHistoryBrush => reset!(art_history_style, art_history_area, art_history_tolerance),
         Tool::PatternStamp => reset!(pattern_stamp_aligned, pattern_stamp_impressionist, pattern_stamp_scale, pattern_stamp_angle, pattern_stamp_pattern),
-        Tool::Blur => reset!(strength, protect_detail, blur_mode),
-        Tool::Sharpen => reset!(strength, protect_detail, sharpen_mode),
-        Tool::Smudge => reset!(strength, finger_painting, smudge_mode),
+        Tool::Blur => reset!(strength, blur_mode),
+        Tool::Sharpen => reset!(sharpen_strength, protect_detail, sharpen_mode),
+        Tool::Smudge => reset!(smudge_strength, finger_painting, smudge_mode),
         Tool::Dodge | Tool::Burn => reset!(tone_range, exposure, protect_tones),
         Tool::Sponge => reset!(sponge_mode, sponge_flow, vibrance),
         Tool::Slice => reset!(slice_style, slice_width, slice_height),
         Tool::Pen => reset!(vector_mode, align_edges, pen_path_op, pen_path_mode_op, pen_auto_add_delete, path_options),
-        Tool::CurvaturePen => reset!(vector_mode, align_edges, pen_path_op, pen_path_mode_op),
+        Tool::CurvaturePen => reset!(vector_mode, align_edges, pen_path_op, pen_path_mode_op, path_options),
         Tool::FreeformPen => reset!(vector_mode, align_edges, pen_path_op, pen_path_mode_op, curve_fit),
         Tool::Line => reset!(
             shape_mode,
@@ -527,7 +537,7 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
             )
         }
         Tool::MixerBrush => reset!(mixer_combination),
-        Tool::PathSelection => reset!(path_select_all_layers),
+        Tool::PathSelection => reset!(path_select_all_layers, path_constrain_dragging),
         Tool::ColorSampler
         | Tool::Ruler
         | Tool::Note
