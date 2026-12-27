@@ -17,7 +17,7 @@ use photocraft_doc::{Document, LayerContent, LayerId, TextLayer, TextStyles};
 use serde_json::{Map, Value, json};
 
 use crate::commands::CommandSpec;
-use crate::type_cmds::{apply_char_props, apply_para_props, check_list, check_list_marker, check_size_tracking, refresh_at, type_size_in_range};
+use crate::type_cmds::{apply_char_props, apply_para_props, check_kerning, check_list, check_list_marker, check_size_tracking, refresh_at, type_size_in_range};
 use crate::{EngineError, Result, Session};
 
 const FAMILY: &str = photocraft_text::fonts::DEFAULT_FAMILY;
@@ -152,6 +152,45 @@ fn touched<T: serde::Serialize + Default + Clone>(perturbed: T, apply: impl Fn(&
     obj(&a).into_iter().filter(|(k, v)| k != "style_sheet" && all_b.get(k) == Some(v)).collect()
 }
 
+/// Largest indent or paragraph space of a style, either side of zero, in points.
+const PARA_SPACING_MAX_PT: f64 = 1296.0;
+/// The indents and spacing, under their panel and model keys.
+const PARA_SPACING_KEYS: [&str; 10] = [
+    "startIndent",
+    "endIndent",
+    "firstLineIndent",
+    "spaceBefore",
+    "spaceAfter",
+    "start_indent_pt",
+    "end_indent_pt",
+    "first_line_indent_pt",
+    "space_before_pt",
+    "space_after_pt",
+];
+/// The `caps` words: the panel forms, then the model values.
+const CAPS_WORDS: [&str; 8] = ["normal", "small", "smallCaps", "all", "allCaps", "Normal", "SmallCaps", "AllCaps"];
+
+/// Refuses values a style would otherwise store out of range or read as a default.
+fn check_style_values(obj: &Map<String, Value>) -> std::result::Result<(), String> {
+    let max = PARA_SPACING_MAX_PT;
+    for key in PARA_SPACING_KEYS {
+        if let Some(v) = obj.get(key)
+            && !v.as_f64().is_some_and(|x| (-max..=max).contains(&x))
+        {
+            return Err(format!("{key} must be between -{max} and {max} pt"));
+        }
+    }
+    if let Some(v) = obj.get("caps")
+        && !v.as_str().is_some_and(|word| CAPS_WORDS.contains(&word))
+    {
+        return Err(format!("caps must be one of: {}", CAPS_WORDS.join(", ")));
+    }
+    if let Some(kerning) = obj.get("kerning") {
+        check_kerning(&serde_json::json!({ "kerning": kerning }))?;
+    }
+    Ok(())
+}
+
 /// Whether the Character/Paragraph-panel key `key` with `value` sets anything in a style.
 fn usable_panel_key(key: &str, value: &Value) -> bool {
     match key {
@@ -202,6 +241,7 @@ fn parse_attrs(cmd: &str, v: &Value) -> Result<(StyleAttrs, StyleAttrs)> {
     {
         return Err(bad(cmd, "size_pt must be between 0.01 and 1296 pt"));
     }
+    check_style_values(obj).map_err(|m| bad(cmd, m))?;
     for (k, x) in obj {
         // Names shared by the model and the panels (`color`, `align`, `caps`, …) are read as
         // model values when they parse as such, else as panel values ("#ff0000", "center").
@@ -799,6 +839,89 @@ fn set_options(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
     Ok(v)
 }
 
+/// `type.characterStyle.load`: adds the character styles of a PSD or PSB file to the active document.
+pub const LOAD_CHARACTER_STYLES: &str = "type.characterStyle.load";
+
+/// What `type.characterStyle.load` does with a style whose name the document already has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Duplicates {
+    Replace,
+    Skip,
+}
+
+/// The character styles of the file a load names: `data` (base64, the web's picker) or `path`. Any `data`, a
+/// null too, wins over `path`: the automation policy lets a call with `data` through as one that opens no file.
+fn file_character_styles(p: &Value) -> Result<Vec<CharacterStyleDef>> {
+    use photocraft_io::text_styles_map as map;
+    let (name, found) = match (p.get("data"), p.get("path").and_then(Value::as_str)) {
+        (Some(data), _) => {
+            let bytes = data.as_str().and_then(photocraft_paint::tile::b64_decode).ok_or_else(|| bad(LOAD_CHARACTER_STYLES, "`data` is not base64"))?;
+            ("the file", map::character_styles_of_bytes(bytes))
+        }
+        #[cfg(any(unix, windows))]
+        (None, Some(path)) => (path, map::character_styles_of_file(std::path::Path::new(path))),
+        #[cfg(not(any(unix, windows)))]
+        (None, Some(path)) => return Err(EngineError::Other(format!("cannot read {path}: no file system on the web"))),
+        (None, None) => return Err(bad(LOAD_CHARACTER_STYLES, "missing `path` (.psd or .psb file) or `data`")),
+    };
+    let styles = found.map_err(|e| EngineError::Other(format!("no character styles were loaded, {name} could not be read as a PSD or PSB file: {e}")))?;
+    if styles.is_empty() {
+        return Err(EngineError::Other(format!("no character styles were loaded, {name} has none")));
+    }
+    Ok(styles)
+}
+
+/// How many styles of the file in `p` have a name the active document lacks, and how many a name it has. Reads the
+/// file and changes nothing: the panel asks its question with these.
+pub fn character_styles_to_load(s: &Session, p: &Value) -> Result<(usize, usize)> {
+    let own = styles(s)?;
+    let file = file_character_styles(p)?;
+    let duplicates = file.iter().filter(|d| own.character.iter().any(|o| o.name == d.name)).count();
+    Ok((file.len() - duplicates, duplicates))
+}
+
+fn load_character_styles(s: &mut Session, p: &Value) -> Result<Value> {
+    let choice = match p.get("duplicates") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(match v.as_str() {
+            Some("replace") => Duplicates::Replace,
+            Some("skip") => Duplicates::Skip,
+            _ => return Err(bad(LOAD_CHARACTER_STYLES, format!("`duplicates` must be \"replace\" or \"skip\", got {v}"))),
+        }),
+    };
+    let own = styles(s)?;
+    let (known, new): (Vec<_>, Vec<_>) = file_character_styles(p)?.into_iter().partition(|d| own.character.iter().any(|o| o.name == d.name));
+    if !known.is_empty() && choice.is_none() {
+        return Err(EngineError::Other(format!(
+            "no character styles were loaded: {} of the file are unique and {} are duplicates of names the document has; pass `duplicates`: \"replace\" or \"skip\"",
+            new.len(),
+            known.len()
+        )));
+    }
+    const LABEL: &str = "Load Character Styles";
+    let (added, duplicates, mut layers) = (new.len(), known.len(), 0);
+    let replace = duplicates > 0 && choice == Some(Duplicates::Replace);
+    // The new names never belong to a step, whatever the answer: undoing Replace keeps them, as after Skip.
+    if added > 0 {
+        crate::type_extra_cmds::add_styles_outside_history(s, LABEL, &TextStyles { character: new, ..Default::default() })?;
+    }
+    if replace {
+        let before = styles(s)?;
+        let mut st = before.clone();
+        for own in &mut st.character {
+            if let Some(def) = known.iter().find(|d| d.name == own.name) {
+                own.attrs.clone_from(&def.attrs);
+            }
+        }
+        // A file whose settings the document already has takes no step.
+        if st != before {
+            layers = commit(s, LABEL, st, &[], Op::default())?;
+        }
+    }
+    let (replaced, skipped) = if replace { (duplicates, 0) } else { (0, duplicates) };
+    Ok(json!({ "added": added, "replaced": replaced, "skipped": skipped, "layers": layers }))
+}
+
 fn apply(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
     let cmd = if paragraph { "type.paragraphStyle.apply" } else { "type.characterStyle.apply" };
     let st = styles(s)?;
@@ -964,6 +1087,16 @@ macro_rules! style_specs {
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = style_specs!(false, "type.characterStyle", "Character");
+    v.push(CommandSpec {
+        id: LOAD_CHARACTER_STYLES,
+        label: "Load Character Styles",
+        menu: &[],
+        shortcut: None,
+        params: r#"{"path":".psd or .psb file"?,"data":base64 bytes? (instead of a path),"duplicates":"replace"|"skip"? (for names the document has; without it such a file is refused with both counts)} → {"added","replaced","skipped","layers"}"#,
+        enabled: has_doc,
+        journal: true,
+        run: load_character_styles,
+    });
     v.extend(style_specs!(true, "type.paragraphStyle", "Paragraph"));
     v
 }
@@ -973,6 +1106,10 @@ pub fn specs() -> Vec<CommandSpec> {
 mod character_styles_history_names_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../paragraph_style_set_invalid_values_tests.rs"]
+mod paragraph_style_set_invalid_values_tests;
 
 #[cfg(test)]
 #[path = "../character_styles_list_history_tests.rs"]
