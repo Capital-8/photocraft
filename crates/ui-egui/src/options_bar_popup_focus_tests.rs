@@ -4,10 +4,12 @@
 use craft::ui::canvas::MomentaryCommands;
 use craft::ui::runtime::overlay;
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use photocraft_doc::{LayerContent, LayerId};
+use photocraft_engine::presets::PresetsExt as _;
+use photocraft_engine::presets::tools::ToolPreset;
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -95,21 +97,16 @@ const CLOSINGS: [(Popup, Close); 6] = [
     (Popup::Switcher, Close::Button),
 ];
 
-/// The Crop tool with a crop dragged on the canvas and not committed.
+/// The Crop tool with a crop started by a ratio and not committed. A frame drawn on the canvas would grey the bar's
+/// buttons (#31225), so no popup of the bar could be opened over it; a ratio, as a tool preset picks it, leaves them live.
 fn cropping() -> H {
     let mut h = harness(Tool::Crop);
-    let from = h.ctx.content_rect().center() - vec2(60.0, 50.0);
-    h.hover_at(from);
-    h.run_steps(1);
-    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.run_steps(1);
-    for step in 1..=4 {
-        h.event(Event::PointerMoved(from + vec2(30.0, 25.0) * step as f32));
-        h.run_steps(1);
-    }
-    h.event(Event::PointerButton { pos: from + vec2(120.0, 100.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(4);
-    assert!(crop_live(&h), "the drag starts a crop");
+    let ratio = "1:1";
+    let settings = json!({"toolOptions": {"crop_ratio": ratio}});
+    h.state_mut().session.presets_mut().tool_presets = vec![ToolPreset { name: ratio.into(), tool: "crop".into(), options: settings }];
+    crate::panels::preset_panels::tool_presets::pick(h.state_mut(), ratio);
+    h.run_steps(6);
+    assert!(crop_live(&h), "the ratio starts a crop");
     h
 }
 
@@ -162,18 +159,26 @@ fn space_holds_the_hand_after_a_popup_closes() {
     }
 }
 
+/// Text being typed greys the bar's buttons (#31225), so a popup is open only when the edit starts under it (a command,
+/// not a press on the canvas, which would close it): the edit closes it with its greyed button, and the keys go to the
+/// text.
 #[test]
 fn typing_goes_on_in_the_edited_text_after_a_popup_closes() {
+    use crate::canvas::{ToolEvent, tool_event};
     let _ = photocraft_text::shared();
     for popup in [Popup::Picker, Popup::ToolMenu, Popup::Switcher] {
         let mut h = harness(Tool::Type);
-        let at = h.ctx.content_rect().center();
-        click(&mut h, at, PointerButton::Primary);
+        press_opener(&mut h, popup, Tool::Type);
+        assert!(popup_open(&h), "{popup:?} opens");
+        tool_event(h.state_mut(), ToolEvent::Down { x: 60.0, y: 60.0, pressure: 1.0 }, Modifiers::NONE);
+        tool_event(h.state_mut(), ToolEvent::Up { x: 60.0, y: 60.0 }, Modifiers::NONE);
+        h.run_steps(6);
+        assert!(h.state().ui.text_edit.is_some(), "{popup:?}: the edit starts");
+        assert!(!popup_open(&h), "{popup:?}: the edit closes it");
         h.event(Event::Text("ab".into()));
         h.run_steps(4);
-        assert_eq!(edited_text(&h).as_deref(), Some("ab"), "a click on the canvas starts the text");
+        assert_eq!(edited_text(&h).as_deref(), Some("ab"), "{popup:?}: typed text goes to the edit");
         key(&mut h, Key::ArrowLeft);
-        open_and_close(&mut h, popup, Close::Escape, Tool::Type);
         h.event(Event::Text("XY".into()));
         h.run_steps(4);
         assert_eq!(edited_text(&h).as_deref(), Some("aXYb"), "{popup:?}: at the caret");
