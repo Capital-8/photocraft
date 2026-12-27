@@ -28,7 +28,7 @@ pub fn import(doc: &mut Document) -> Vec<String> {
         let Some(sh) = photocraft_text::psd_styles::read_style_sheets(&raw, dpi) else { continue };
         let cmap = merge_character_sheets(&sh, &mut styles, &mut char_ids, &mut warnings);
         let mut pmap: HashMap<usize, u32> = HashMap::new();
-        for (ix, name, p, cs) in &sh.para_sheets {
+        for (((ix, name, p, cs), para_set), char_set) in sh.para_sheets.iter().zip(&sh.para_attrs).zip(&sh.para_char_attrs) {
             let id = if let Some(id) = para_ids.get(name).copied() {
                 id
             } else {
@@ -36,9 +36,10 @@ pub fn import(doc: &mut Document) -> Vec<String> {
                     warnings.push(format!("paragraph style {:?} was not imported: style id space exhausted", name));
                     continue;
                 };
-                let mut char_attrs = cs.as_ref().map(|c| diff_attrs(c, &sh.normal_char)).unwrap_or_default();
+                let mut char_attrs = char_set.clone().or_else(|| cs.as_ref().map(|c| diff_attrs(c, &sh.normal_char))).unwrap_or_default();
                 char_attrs.remove("postscript_name");
-                styles.paragraph.push(ParagraphStyleDef { id, name: name.clone(), para_attrs: diff_attrs(p, &sh.normal_para), char_attrs });
+                let para_attrs = para_set.clone().unwrap_or_else(|| diff_attrs(p, &sh.normal_para));
+                styles.paragraph.push(ParagraphStyleDef { id, name: name.clone(), para_attrs, char_attrs });
                 para_ids.insert(name.clone(), id);
                 id
             };
@@ -59,7 +60,7 @@ fn merge_character_sheets(
     warnings: &mut Vec<String>,
 ) -> HashMap<usize, u32> {
     let mut map = HashMap::new();
-    for (ix, name, st) in &sh.char_sheets {
+    for ((ix, name, st), set) in sh.char_sheets.iter().zip(&sh.char_attrs) {
         let id = if let Some(id) = ids.get(name).copied() {
             id
         } else {
@@ -67,7 +68,7 @@ fn merge_character_sheets(
                 warnings.push(format!("character style {name:?} was not imported: style id space exhausted"));
                 continue;
             };
-            let mut attrs = diff_attrs(st, &sh.normal_char);
+            let mut attrs = set.clone().unwrap_or_else(|| diff_attrs(st, &sh.normal_char));
             attrs.remove("postscript_name");
             styles.character.push(CharacterStyleDef { id, name: name.clone(), attrs });
             ids.insert(name.clone(), id);
@@ -153,4 +154,21 @@ pub fn export_tysh(data: &[u8], t: &TextLayer, styles: &TextStyles, dpi: f32) ->
         return None;
     }
     photocraft_text::psd_styles::write_style_sheets(data, t, styles, dpi)
+}
+
+/// Warnings for the named styles a PSD of `doc` leaves out: they are kept in the text data of the
+/// type layers ([`export_tysh`]), so a document without one has no place for them (#27569).
+/// `layered` is whether the file has a layer section: the Indexed, Bitmap and Multichannel
+/// writers have none, so they write no type layer even when the document has one.
+pub(crate) fn unsaved_style_warnings(doc: &Document, layered: bool) -> Vec<String> {
+    let has_type_layer = doc.walk().into_iter().any(|(_, _, l)| matches!(l.content, LayerContent::Text(_)));
+    if layered && has_type_layer {
+        return Vec::new();
+    }
+    let why = if has_type_layer { "this color mode has no layers" } else { "this document has none" };
+    [("character", doc.text_styles.character.is_empty()), ("paragraph", doc.text_styles.paragraph.is_empty())]
+        .into_iter()
+        .filter(|(_, none)| !none)
+        .map(|(kind, _)| format!("{kind} styles were not saved: the file keeps them with its type layers, and {why}"))
+        .collect()
 }
