@@ -150,9 +150,18 @@ pub(crate) fn answer(app: &mut PhotocraftApp, _ctx: &egui::Context, answer: &mut
 fn delete(app: &mut PhotocraftApp, paragraph: bool, ids: &[u64]) -> bool {
     app.ui.type_panels.options = None;
     for id in ids {
-        if let Err(error) = app.run(command(paragraph), json!({"id": id})) {
+        let mut params = json!({"id": id});
+        // During a text edit a paragraph style's deletion is part of the edit's state, so Cancel takes it back with the
+        // rest (#31560).
+        if paragraph && let Some(edit) = crate::type_tool::active_edit(app) {
+            params["coalesce"] = json!(edit.session);
+        }
+        if let Err(error) = app.run(command(paragraph), params) {
             alerts::report_error(app, error);
             return false;
+        }
+        if paragraph {
+            crate::type_tool::name_edit_history(app);
         }
     }
     true
