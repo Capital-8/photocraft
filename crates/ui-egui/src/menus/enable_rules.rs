@@ -124,9 +124,23 @@ pub(crate) fn selection_menu_layer_blocks(app: &crate::PhotocraftApp, tool: crat
     }
 }
 
+/// The Layer Mask entries that work on the Background: they turn it into "Layer 0" with the mask (#30511). The engine
+/// greys the two selection entries without a selection. Not in the modes without layers, with Lock All (the command
+/// refuses) or in Quick Mask (not measured).
+fn adds_mask_to_background(doc: &Document, background: &Layer, id: &str) -> bool {
+    matches!(id, "layer.layerMask.revealAll" | "layer.layerMask.hideAll" | "layer.layerMask.revealSelection" | "layer.layerMask.hideSelection")
+        && !matches!(doc.mode, ColorMode::Bitmap | ColorMode::Indexed | ColorMode::Multichannel)
+        && !doc.effective_locks(background.id).all
+        && doc.quick_mask.is_none()
+}
+
 /// Commands Photoshop greys while the Background layer is the active layer.
-fn background_blocks(id: &str, has_selection: bool) -> bool {
-    let prefixes = ["layer.layerMask.", "layer.vectorMask.", "layer.arrange.", "layer.matting."];
+fn background_blocks(doc: &Document, background: &Layer, id: &str) -> bool {
+    if id.starts_with("layer.layerMask.") {
+        return !adds_mask_to_background(doc, background, id);
+    }
+    let has_selection = doc.selection.is_some();
+    let prefixes = ["layer.vectorMask.", "layer.arrange.", "layer.matting."];
     if prefixes.iter().any(|p| id.starts_with(p)) {
         return true;
     }
@@ -163,7 +177,8 @@ fn kind_blocks(id: &str, l: &Layer) -> bool {
         "layer.rasterize.shape" | "layer.rasterize.rasterizeShape" => !matches!(c, LayerContent::Shape(_)),
         "layer.rasterize.fillContent" => !matches!(c, LayerContent::Fill(_)),
         "layer.rasterize.smartObject" => !matches!(c, LayerContent::Smart(_)),
-        "layer.rasterize.vectorMask" => l.vector_mask.is_none(),
+        // Vector Mask › Enable and Link are greyed with their labels (`items::name_vector_mask_rows`), Delete here (#30654).
+        "layer.rasterize.vectorMask" | "layer.vectorMask.delete" => l.vector_mask.is_none(),
         // What the command converts: type, shape, fill, Smart Object and generative layers, and
         // vector masks ("all vector data"). Effects stay live: Rasterize › Layer Style bakes them.
         "layer.rasterize.layer" => {
@@ -228,6 +243,10 @@ pub fn disabled_for(doc: &Document, active: Option<&Layer>, id: &str) -> bool {
     if only_background && matches!(id, "layer.mergeVisible" | "layer.flattenImage" | "layer.mergeLayers" | "layer.rasterize.allLayers") {
         return true;
     }
+    // Hiding a lone Background would leave nothing to show (#30569). One that is hidden already can still be shown.
+    if only_background && id == "layer.hideLayers" && doc.layers.iter().all(|l| l.visible) {
+        return true;
+    }
     // A lone Background has no transparency or mask to load: Load Selection waits for a saved
     // selection or Quick Mask (#13293). The command itself still loads the colour channels, as a
     // Ctrl-click on a channel does.
@@ -246,7 +265,7 @@ pub fn disabled_for(doc: &Document, active: Option<&Layer>, id: &str) -> bool {
         return true;
     }
     let Some(l) = active else { return false };
-    if crate::doc_props_ui::is_background(doc, l) && background_blocks(id, doc.selection.is_some()) {
+    if crate::doc_props_ui::is_background(doc, l) && background_blocks(doc, l, id) {
         return true;
     }
     kind_blocks(id, l)
@@ -260,7 +279,7 @@ enum Targets {
     /// Some selected layer other than the lowest can (Create Clipping Mask clips every selected layer
     /// but the lowest, which becomes the base).
     AllButLowest,
-    /// Some selected layer without a layer mask can take one.
+    /// Some selected layer without a layer mask can take one. The command skips the Background among several layers.
     WithoutMask,
 }
 
@@ -295,7 +314,7 @@ pub fn disabled_for_selection(doc: &Document, selected: &[LayerId], active: Opti
         return disabled_for(doc, active, id) || active.is_some_and(|l| would_replace_mask(id, l));
     };
     let layers = selected.iter().filter_map(|l| doc.layer(*l));
-    let can = |l: &Layer| !disabled_for(doc, Some(l), id) && (!matches!(rule, Targets::WithoutMask) || l.mask.is_none());
+    let can = |l: &Layer| !disabled_for(doc, Some(l), id) && (!matches!(rule, Targets::WithoutMask) || (l.mask.is_none() && !doc.is_background(l.id)));
     let any = match rule {
         Targets::AllButLowest => layers.skip(1).any(&can),
         Targets::Any | Targets::WithoutMask => layers.into_iter().any(can),
@@ -445,6 +464,17 @@ pub fn refusal(app: &crate::PhotocraftApp, id: &str, params: &serde_json::Value)
         return None;
     }
     let st = app.session.active()?;
+    // The two fit rows take no params, so a request that passes some is refused as the bare one is (#32389).
+    if matches!(id, "view.fitLayersOnScreen" | "view.fitArtboardOnScreen") && !crate::menus::is_enabled(app, id) {
+        return Some(
+            if id == "view.fitLayersOnScreen" {
+                tl!("Fit Layer(s) on Screen needs a selected layer.")
+            } else {
+                tl!("Fit Artboard on Screen needs a selected artboard or a selected layer inside one.")
+            }
+            .into(),
+        );
+    }
     if hidden_layer_refuses(app, id, params) {
         return Some(tl!("This command is unavailable because the target layer is hidden.").into());
     }
@@ -535,6 +565,15 @@ pub fn disabled(app: &crate::PhotocraftApp, id: &str) -> bool {
         return true;
     }
     if greyed_while_typing(id) && editing_here(app) {
+        return true;
+    }
+    // Layer Style › Copy Layer Style, Create Layer and Global Light… need a single selected layer: the first two would
+    // act on the active one only (#30520). The commands themselves still take a named layer.
+    if matches!(id, "layer.layerStyle.copyLayerStyle" | "layer.layerStyle.createLayer" | "layer.layerStyle.globalLight") && st.selected_layers().len() > 1 {
+        return true;
+    }
+    // An adjustment layer on its own has nothing to export (#30550). With several layers selected the entry stays.
+    if id == "layer.quickExportAsPng" && st.selected_layers().len() == 1 && active.is_some_and(|l| matches!(l.content, LayerContent::Adjustment(_))) {
         return true;
     }
     // Combine Shapes needs two or more selected shape layers and nothing else (#18450).
@@ -784,11 +823,11 @@ mod tests {
         type Case<'a> = (&'a str, Setup, &'a [(&'a str, bool)]);
         let cases: &[Case<'_>] = &[
             (
-                "a lone Background greys styles, masks, arranging, merges and transforms",
+                "a lone Background greys styles, arranging, merges and transforms",
                 lone_background,
                 &[
                     ("layer.layerStyle.dropShadow", true),
-                    ("layer.layerMask.revealAll", true),
+                    ("layer.layerMask.revealAll", false), // it becomes a layer with the mask (#30511)
                     ("layer.arrange.bringForward", true),
                     ("layer.mergeDown", true),
                     ("edit.freeTransform", true),
@@ -1032,8 +1071,20 @@ mod quick_mask_menus_greyed_tests;
 mod quick_mask_select_menu_tests;
 
 #[cfg(test)]
+#[path = "quick_export_adjustment_tests.rs"]
+mod quick_export_adjustment_tests;
+
+#[cfg(test)]
+#[path = "layer_style_multi_select_tests.rs"]
+mod layer_style_multi_select_tests;
+
+#[cfg(test)]
 #[path = "select_menu_multichannel_tests.rs"]
 mod select_menu_multichannel_tests;
+
+#[cfg(test)]
+#[path = "hide_flat_document_tests.rs"]
+mod hide_flat_document_tests;
 
 #[cfg(test)]
 #[path = "locked_layer_filter_enable_tests.rs"]
@@ -1054,6 +1105,10 @@ mod several_layers_distort_greyed_tests;
 #[cfg(test)]
 #[path = "../vector_mask_add_enabled_tests.rs"]
 mod vector_mask_add_enabled_tests;
+
+#[cfg(test)]
+#[path = "../vector_mask_delete_enabled_tests.rs"]
+mod vector_mask_delete_enabled_tests;
 
 #[cfg(test)]
 #[path = "transform_hidden_layer_enabled_tests.rs"]
@@ -1086,3 +1141,7 @@ mod combine_shapes_enabled_states_tests;
 #[cfg(test)]
 #[path = "layer_mask_existing_tests.rs"]
 mod layer_mask_existing_tests;
+
+#[cfg(test)]
+#[path = "layer_mask_background_tests.rs"]
+mod layer_mask_background_tests;
