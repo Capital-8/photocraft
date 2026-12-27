@@ -83,6 +83,8 @@ impl PhotocraftApp {
         if !shortcuts::measuring(self) {
             crate::brush_picker::note_recent(self);
         }
+        // A preset picked while Brush Settings is closed or on another page still scrolls its grid later (#28355).
+        crate::brush_sections::note_preset_change(self);
         // A selection gone by any route puts the Selection Brush's bar back on Add (#16848).
         crate::retouch_ui::settle_selection_brush_mode(self);
         // An Enter that asked for the Selection Brush's Opacity field lapses with the tool (#20341).
@@ -112,6 +114,7 @@ impl PhotocraftApp {
         }
         // So does selecting another layer or document by any route (#6483).
         type_tool::end_if_left(self);
+        type_tool::follow_anti_alias(self);
         transform_tool::end_if_left(self);
         prefs_ui::tick(self, ctx, web_time::Instant::now());
         #[cfg(not(target_arch = "wasm32"))]
@@ -174,6 +177,8 @@ impl PhotocraftApp {
     /// Shared UI body.
     pub fn ui_frame(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // What the logic tick left of a type edit, for the input of every window this pass shows (#28596).
+        type_tool::note_text_edit_open(self, &ctx);
         crate::canvas::paint_tool::note_press(&ctx);
         // A real UI pass, not a hidden `run_logic` tick, which leaves these input values stale:
         // only this phase counts toward settling.
@@ -311,7 +316,9 @@ impl PhotocraftApp {
                 } else {
                     // Shift+Tab hides the panels and keeps the tools: the toolbar is a panel of the dock.
                     let panels_hidden = cx.shell().is_some_and(|shell| shell.panels_hidden());
-                    crate::panel_docking::show(app, ui, panels_hidden);
+                    // Edit › Search takes the end edge at full height, and the dock lays out in what it leaves (#26535).
+                    let room = crate::palette::dock(app, ui);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| crate::panel_docking::show(app, ui, panels_hidden));
                 }
                 transform_tool::apply_waiting_warp(app);
                 notices::show(app, ui);
