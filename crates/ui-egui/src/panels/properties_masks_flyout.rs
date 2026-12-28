@@ -1,5 +1,5 @@
-//! Layer-mask commands at the top of the Properties panel's dock menu, and the entries of a Levels adjustment
-//! layer (#25709).
+//! The Properties panel's dock menu: the layer-mask commands at its top, the entries of a Levels adjustment layer
+//! (#25709), and when its closing rows are greyed.
 
 use std::sync::Arc;
 
@@ -70,6 +70,11 @@ fn levels_layer(app: &PhotocraftApp) -> Option<LevelsFacts> {
     Some(LevelsFacts { layer: layer.id, at_defaults, auto: levels_cmds::auto_possible(state.doc.mode, adj).is_ok() })
 }
 
+/// What the Levels rows read of the active layer, for the key the Properties menu states are derived under.
+pub(crate) fn levels_key(app: &PhotocraftApp) -> Option<(u64, bool, bool)> {
+    levels_layer(app).map(|facts| (facts.layer.0, facts.at_defaults, facts.auto))
+}
+
 /// Each Levels row's command with its label and state. Auto-Select Parameter, Delete Current Preset and Show
 /// Clipping for Black/White Points are listed greyed: PhotoCraft has no parameter auto-select, no user Levels preset
 /// list (so the current preset is never one the user could delete) and no clipping display for the menu to switch yet.
@@ -123,6 +128,16 @@ fn run_levels(app: &mut PhotocraftApp, id: &str) {
         app.ui.status = error;
         app.ui.status_error = true;
     }
+}
+
+/// Whether the menu greys Close and Close Tab Group: while a transform box is open and has been changed, as the
+/// reference does (#25389). An unchanged box leaves them enabled. A drag on the box counts once it ends, so the answer
+/// does not change in the middle of one; a Warp drag counts from its first move, so there the answer, and the panel's
+/// version key with it, can change mid-drag (no menu can be open then). A bend held while a box mode is picked is a
+/// change too. A box that is still being applied in another document greys nothing here.
+pub(crate) fn close_held(app: &PhotocraftApp) -> bool {
+    let here = || crate::transform_tool::transform_document(app).is_none_or(|document| app.active_doc_id() == Ok(document));
+    app.ui.transform.as_ref().is_some_and(|transform| here() && (transform.change_applied() || crate::transform_tool::holds_bend(app)))
 }
 
 pub(crate) fn panel_rows(app: &PhotocraftApp) -> Vec<PanelRow> {
