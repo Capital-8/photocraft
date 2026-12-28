@@ -43,6 +43,14 @@ fn active(s: &Session) -> Option<&str> {
     }
 }
 
+/// The view Undo brings back: an eye switched off from there on is the user's choice, so none counts as switched off by
+/// the user then ([`ChannelView::alpha_hidden_by_user`]).
+fn brought_back(view: &ChannelView) -> ChannelView {
+    let mut view = view.clone();
+    view.alpha_hidden_by_user.clear();
+    view
+}
+
 fn set_eye(s: &mut Session, channel: &str, visible: bool) {
     s.execute("channel.setVisible", json!({"channel": channel, "visible": visible})).unwrap();
 }
@@ -134,7 +142,7 @@ fn undo_brings_back_the_earlier_channel_and_eyes() {
         new_spot(&mut s, "Ink");
         assert_eq!(s.active().unwrap().history.past_len(), steps + 1, "one history state");
         assert!(s.undo());
-        assert_eq!((names(&s), view(&s)), (vec!["Alpha 1", "Alpha 2"], &before), "from {earlier}");
+        assert_eq!((names(&s), view(&s)), (vec!["Alpha 1", "Alpha 2"], &brought_back(&before)), "from {earlier}");
     }
 }
 
@@ -164,7 +172,7 @@ fn coalesced_new_spot_channels_keep_their_view_for_undo_and_redo() {
     }
     assert_eq!(s.active().unwrap().history.past_len(), steps + 1, "one history state");
     assert!(s.undo());
-    assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &before));
+    assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &brought_back(&before)));
     s.execute("channel.target", json!({"channel": "Alpha 1"})).unwrap();
     assert!(s.redo());
     assert_eq!((names(&s), active(&s)), (vec!["First", "Second", "Alpha 1"], Some("Alpha 1")));
@@ -182,7 +190,7 @@ fn a_new_spot_channel_that_joins_an_earlier_step_keeps_its_view_for_undo_and_red
     s.execute("channel.newSpot", json!({"name": "Ink", "fromSelection": false, "coalesce": "both"})).unwrap();
     assert_eq!(s.active().unwrap().history.past_len(), steps + 1, "one history state");
     assert!(s.undo());
-    assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &before));
+    assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &brought_back(&before)));
     assert!(s.redo());
     assert_eq!((names(&s), shown(&s)), (vec!["Ink", "Alpha 1"], vec!["Ink"]));
 }
@@ -219,7 +227,7 @@ fn deleting_the_state_of_a_new_spot_channel_brings_the_view_back() {
         let row = s.active().unwrap().history.past_len();
         s.execute("layer.select", json!({"layer": plain.0})).unwrap();
         s.execute("history.deleteState", json!({"state": row})).unwrap();
-        assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &before), "non-linear {non_linear}, from {target}");
+        assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &brought_back(&before)), "non-linear {non_linear}, from {target}");
     }
 }
 
@@ -236,7 +244,7 @@ fn undo_to_a_later_state_that_stayed_brings_the_view_back() {
     new_spot(&mut s, "Ink");
     assert!(s.undo());
     assert_eq!(s.active().unwrap().doc.layers.len(), 2, "the state that stayed");
-    assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &before));
+    assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &brought_back(&before)));
     s.execute("channel.target", json!({"channel": "Alpha 1"})).unwrap();
     assert!(s.redo());
     assert_eq!((names(&s), active(&s)), (vec!["Ink", "Alpha 1"], Some("Alpha 1")));
@@ -381,7 +389,7 @@ fn an_action_with_new_spot_channels_keeps_the_view_for_undo_and_redo() {
         assert_eq!(s.active().unwrap().history.past_len(), (steps + 1).min(states - 1), "one history state");
         assert_eq!(active(&s), Some("Second"));
         assert!(s.undo());
-        assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &before), "{states} states");
+        assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &brought_back(&before)), "{states} states");
         s.execute("channel.target", json!({"channel": "Alpha 1"})).unwrap();
         assert!(s.redo());
         assert_eq!((names(&s), active(&s)), (vec!["First", "Second", "Alpha 1"], Some("Alpha 1")));
@@ -426,7 +434,7 @@ fn undo_to_the_source_state_that_stayed_keeps_the_target_on_its_channel() {
         assert!(s.undo());
         assert_eq!((names(&s), s.active().unwrap().doc.layers.len()), (vec!["Alpha 1", "Alpha 2"], 1), "the source state");
         if own_state {
-            assert_eq!(view(&s), &before);
+            assert_eq!(view(&s), &brought_back(&before));
         } else {
             assert_eq!((shown(&s), active(&s)), (vec!["Alpha 1"], Some("Alpha 1")));
         }
@@ -450,7 +458,7 @@ fn deleting_a_state_between_two_others_joins_what_their_steps_keep() {
         }
         s.execute("history.deleteState", json!({"state": first})).unwrap();
         assert!(undone > 0 || s.undo());
-        assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &before), "{undone} undone");
+        assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &brought_back(&before)), "{undone} undone");
         assert!(s.redo());
         assert_eq!((names(&s), active(&s)), (vec!["First", "Second", "Alpha 1"], Some("Alpha 1")), "{undone} undone");
     }
@@ -465,7 +473,7 @@ fn deleting_a_state_between_two_others_joins_what_their_steps_keep() {
     new_spot(&mut s, "Ink");
     s.execute("history.deleteState", json!({"state": between})).unwrap();
     assert!(s.undo());
-    assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &before));
+    assert_eq!((names(&s), view(&s)), (vec!["Alpha 1"], &brought_back(&before)));
 }
 
 /// Not measured, so kept: in Quick Mask the mask stays what is edited, and leaving it targets the ink from before.

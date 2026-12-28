@@ -179,7 +179,9 @@ mod channel_index {
     #[test]
     fn a_new_spot_channel_has_nothing_to_bring_back_from_the_state_before_it() {
         let (mut s, state) = with_a_spot_after(&["Alpha 1"]);
-        fill(&mut s, "white", 0);
+        // A spot channel stores ink, so the black fill is what it holds as 1.
+        fill(&mut s, "black", 0);
+        assert_eq!(tone(&s, 0), 1.0);
         // The older state holds `Alpha 1`, black, at the index of `Ink`.
         let refused = s.execute("edit.fill", json!({"contents": "history", "state": state, "target": {"channel": 0}}));
         assert!(refused.is_err(), "{refused:?}");

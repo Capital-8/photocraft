@@ -161,7 +161,7 @@ pub(crate) fn delete_state(s: &mut Session, i: usize, current: usize) -> Result<
         }
         crate::channel_cmds::join_views(st, |id| Some(id) == gone, (above, below));
         // The document is unchanged: a view-only change that keeps a clean document clean.
-        st.bump_view_revision(!st.is_dirty());
+        st.bump_view_revision(st.at_saved_revision());
         return Ok(());
     }
     // The step that made the current state: the layers whose visibility it changed get it back.
@@ -169,7 +169,7 @@ pub(crate) fn delete_state(s: &mut Session, i: usize, current: usize) -> Result<
     let samplers = st.history.current_color_sampler_change().cloned();
     let (mut d, layers) = st.history.drop_current().ok_or_else(|| EngineError::Other("the history can't step back right now".into()))?;
     if let Some(change) = samplers {
-        st.color_samplers = change.before().to_vec();
+        st.step_samplers(&change, false);
     }
     // As Undo does: Save As changes file identity outside history.
     st.keep_file_identity(&mut d);
