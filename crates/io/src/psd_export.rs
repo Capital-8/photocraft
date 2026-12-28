@@ -157,6 +157,8 @@ struct Ex<'c> {
     used_ids: std::collections::HashSet<u32>,
     /// PSD ids assigned to document layers (kept from `psd_id` when unique).
     layer_ids: std::collections::HashMap<photocraft_doc::LayerId, u32>,
+    /// Layers [`Self::emit`] adds that are not in the document (the parts of a frame).
+    export_only: std::collections::HashSet<photocraft_doc::LayerId>,
     /// The generated `Txt2` object number of each type layer (a preserved `TySh` keeps its own
     /// `TextIndex`, others get the next free number; see `photocraft_text::psd::build_txt2`),
     /// written into the `TySh` data this export re-serializes.
@@ -760,18 +762,21 @@ impl Ex<'_> {
                 }
                 Some(read)
             };
-            let keep = raw.iter().any(|(k, d)| matches!(k, b"SoCo" | b"GdFl" | b"PtFl") && as_read(k, d.as_slice()).as_ref() == Some(f));
+            let keep = raw.iter().any(|(k, d)| {
+                matches!(k, b"SoCo" | b"GdFl" | b"PtFl") && (as_read(k, d.as_slice()).as_ref() == Some(f) || blocks::is_fill_before_smooth_curve(k, d, f))
+            });
             if !keep {
                 raw.retain(|(k, _)| !matches!(k, b"SoCo" | b"GdFl" | b"PtFl"));
+                let write = if matches!(l.content, LayerContent::Shape(_)) { blocks::write_shape_fill } else { blocks::write_fill };
                 let written = match shift {
                     // The file measures the phase from the document origin, not from the corner
                     // of the layer's hide-all mask.
                     Some(by) => {
                         let mut written = f.clone();
                         blocks::shift_pattern_phase(&mut written, by);
-                        blocks::write_fill(&written)
+                        write(&written)
                     }
-                    None => blocks::write_fill(f),
+                    None => write(f),
                 };
                 regenerated.push(written);
             }
@@ -899,7 +904,8 @@ impl Ex<'_> {
         if let Some((comps, last)) = &self.comps {
             // Ids are assigned to every layer before emitting.
             let id = self.layer_ids.get(&l.id).copied().unwrap_or(0);
-            crate::comps_map::set_cmls(&mut raw, crate::comps_map::write_cmls(comps, last.as_ref(), l, id));
+            let in_document = !self.export_only.contains(&l.id);
+            crate::comps_map::set_cmls(&mut raw, crate::comps_map::write_cmls(comps, last.as_ref(), l, id, in_document));
         }
         if self.timeline_deleted {
             crate::timeline_map::strip_layer_timeline(&mut raw);
@@ -963,9 +969,9 @@ impl Ex<'_> {
         };
         let same_source = template.as_ref().filter(|t| t.idnt == src.uuid);
         let unchanged = same_source.zip(sm.psd_raw.as_ref()).is_some_and(|(t, data)| self.placed_unchanged(t, data, sm, &stack));
-        // PSD does not record the sampler. An explicit choice (including Bicubic) supersedes
-        // the imported cache when we can resample the source. Missing links still need that cache and mask.
-        let resample_source = if unchanged && !stack.filters.is_empty() && sm.interpolation.is_some() && sm.stack_mode.is_none() {
+        // PSD does not record the sampler. An explicit choice (including Bicubic), or a placement drawn anew here
+        // with the Image Interpolation preference, supersedes the imported cache when we can resample the source. Missing links still need that cache and mask.
+        let resample_source = if unchanged && !stack.filters.is_empty() && sm.interpolation.or(sm.drawn_interpolation).is_some() && sm.stack_mode.is_none() {
             self.source_composite(&src.uuid)
         } else {
             None
@@ -1383,6 +1389,7 @@ impl Ex<'_> {
                 clip.psd_blocks.push((*b"pcFc", std::sync::Arc::new(vec![1])));
                 let cid = self.fresh_id();
                 self.layer_ids.insert(clip.id, cid);
+                self.export_only.insert(clip.id);
                 let mut outer = l.clone();
                 outer.mask = None;
                 outer.vector_mask = None;
@@ -1394,6 +1401,7 @@ impl Ex<'_> {
                     border.psd_blocks.push((*b"pcFs", std::sync::Arc::new(vec![1])));
                     let bid = self.fresh_id();
                     self.layer_ids.insert(border.id, bid);
+                    self.export_only.insert(border.id);
                     parts.push(border);
                 }
                 if let Some(target) = outer.children_mut() {

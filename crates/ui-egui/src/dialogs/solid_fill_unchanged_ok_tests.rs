@@ -76,7 +76,7 @@ fn a_denied_automated_confirmation_cannot_record_history() {
         Err(photocraft_engine::EngineError::Other("fill denied".into()))
     }));
     app.automation_input = true;
-    assert!(confirm(&mut app, document, layer, &picked).unwrap_err().contains("fill denied"));
+    assert!(confirm(&mut app, document, layer, PickerDomain::Legacy, &picked).unwrap_err().contains("fill denied"));
     assert_eq!(app.session.active().unwrap().history.past_len(), steps);
 }
 
