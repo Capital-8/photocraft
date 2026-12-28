@@ -86,6 +86,7 @@ pub(crate) fn add_smart_filter_in(
     let canvas = doc.bounds();
     let icc = crate::adjust_cmds::tone_profile(doc).cloned();
     let doc_mode = doc.mode;
+    let doc_depth = doc.depth;
     let renderable = source_bytes(&doc.metadata, &smart(doc, id)?.source).is_some();
     let sm = smart_mut(doc, id)?;
     if renderable {
@@ -94,6 +95,9 @@ pub(crate) fn add_smart_filter_in(
             && sm.filter_mask.is_none()
         {
             sm.filter_mask = Some(mask_from_selection(sel));
+        } else if selection.is_none() && sm.filter_mask.is_none() && sm.smart_filters.is_empty() {
+            // The first filter without a selection brings a white mask; a later one never brings back a deleted mask.
+            sm.filter_mask = Some(crate::commands::mask_at_depth(LayerMask::reveal_all(), doc_depth)?);
         }
         sm.smart_filters.push(sf);
         return refresh_filter_edit(doc, id, ctx);
@@ -189,6 +193,24 @@ fn edit_filters_excluding_then(
     )
 }
 
+/// Add Filter Mask: the selection becomes the mask and is dropped; without one the mask is white.
+pub(super) fn add_filter_mask(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = layer_param(s, p)?;
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    super::filter_mask_addable(s, id, smart(doc, id)?).map_err(EngineError::Other)?;
+    let mask = doc.selection.as_ref().map_or_else(LayerMask::reveal_all, mask_from_selection);
+    crate::jobs::edit_job(
+        s,
+        "Add Filter Mask",
+        move |doc, _, ctx| {
+            smart_mut(doc, id)?.filter_mask = Some(mask);
+            doc.selection = None;
+            refresh_filter_edit(doc, id, ctx)
+        },
+        move |()| json!({"layer": id.0}),
+    )
+}
+
 fn refresh_filter_edit(doc: &mut Document, id: LayerId, ctx: &crate::jobs::JobCtx) -> Result<()> {
     refresh_or_fail_in(doc, id, ctx)?;
     refresh_mockup_consumers(doc, id, ctx)
@@ -202,7 +224,7 @@ fn refresh_mockup_consumers(doc: &mut Document, id: LayerId, ctx: &crate::jobs::
 }
 
 /// A visible filter this build cannot re-render keeps its effect only in cached pixels.
-fn refuse_kept_filter(sm: &SmartObject, removed: Option<usize>) -> Result<()> {
+pub(super) fn refuse_kept_filter(sm: &SmartObject, removed: Option<usize>) -> Result<()> {
     let kept = |index: usize, f: &photocraft_doc::SmartFilter| {
         sm.filters_enabled && f.visible && Some(index) != removed && crate::commands::find(&f.command).is_none()
     };
@@ -241,10 +263,22 @@ fn filter_index(cmd: &str, p: &Value, sm: &SmartObject) -> Result<usize> {
 
 pub(super) fn set_filter_visible(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "layer.smartFilter.setVisible";
-    edit_filters(s, p, "Smart Filter Visibility", |sm| {
-        let i = filter_index(CMD, p, sm)?;
-        let f = &mut sm.smart_filters[i];
-        f.visible = p.get("visible").and_then(Value::as_bool).unwrap_or(!f.visible);
+    let sm = super::filter_target(s, p)?;
+    let i = filter_index(CMD, p, sm)?;
+    let f = &sm.smart_filters[i];
+    let visible = p.get("visible").and_then(Value::as_bool).unwrap_or(!f.visible);
+    let verb = if visible { "Enable" } else { "Disable" };
+    let name = match f.command.as_str() {
+        _ if f.params["__mockupSurface"] == true => "Mockup Settings",
+        "image.adjustments.vibrance" => "Color and vibrance",
+        command => crate::commands::find(command).map(|spec| spec.label).unwrap_or_else(|| f.params["name"].as_str().unwrap_or(command)),
+    };
+    let name = name.trim_end_matches('…').trim_end_matches("...");
+    // A PSD filter stored without `Nm  ` is imported with an empty name.
+    let name = if name.trim().is_empty() { "Smart filter" } else { name };
+    let label = format!("{verb} Filter Effect ( {name} )");
+    edit_filters(s, p, &label, |sm| {
+        sm.smart_filters[i].visible = visible;
         Ok(())
     })
 }
@@ -451,10 +485,17 @@ pub(super) fn move_filter(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// A filter mask that still is the white one a smart object's first filter brings: enabled, no painted
+/// tiles, white default, full density, no feather.
+fn is_untouched_white_mask(m: &LayerMask) -> bool {
+    m.enabled && m.density == 1.0 && m.feather == 0.0 && m.surface.tile_count() == 0 && m.surface.default_pixel().first().is_some_and(|v| *v >= 0.999)
+}
+
 /// Dragging smart filters onto another smart object in the Layers panel (#4271): they move there,
 /// or are copied with `copy` (⌥-drag in Photoshop). One filter (`filter`) lands on top of the
 /// target's filters; all of them (the Smart Filters row) are added on top too, with the filter
-/// mask when the target has none. Both smart objects are re-rendered in one undo step.
+/// mask when the target has none or only the untouched white one (a painted, selection-made,
+/// disabled or adjusted target mask is kept). Both smart objects are re-rendered in one undo step.
 pub(super) fn transfer_filters(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "layer.smartFilter.transfer";
     let id_of = |key: &str| p.get(key).and_then(Value::as_u64).map(LayerId).ok_or_else(|| bad(CMD, format!("`{key}` must be a layer id")));
@@ -500,7 +541,9 @@ pub(super) fn transfer_filters(s: &mut Session, p: &Value) -> Result<Value> {
         move |doc, _, ctx| {
             let dst = smart_mut(doc, to)?;
             dst.smart_filters.extend(filters);
-            if dst.filter_mask.is_none() {
+            // The source's mask (only given when all filters move) replaces no mask and the untouched white
+            // one the target's first filter brought; a painted, selection-made, disabled or adjusted mask is kept.
+            if mask.is_some() && dst.filter_mask.as_ref().is_none_or(is_untouched_white_mask) {
                 dst.filter_mask = mask;
             }
             if !copy {
