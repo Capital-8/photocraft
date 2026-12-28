@@ -12,14 +12,14 @@
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::dialog::{ButtonPlace, DialogId, StackDialog as _};
-use craft::ui::menu::PanelRow;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
-use craft::ui::runtime::commands::{CommandRef, CommandSet as _, CommandState};
+use craft::ui::runtime::commands::{CommandRef, CommandSet as _};
 use craft::ui::runtime::env::UnitKind;
 use photocraft_doc::DocId;
 use photocraft_doc::text::ParagraphStyle;
 use serde_json::{Map, Value, json};
 
+use super::paragraph_menu_ui::ParagraphMenuCommand;
 use super::{defaults, editing, values};
 use crate::PhotocraftApp;
 use crate::dialogs::{alerts, params};
@@ -288,24 +288,6 @@ pub(crate) fn follow(app: &mut PhotocraftApp) {
         (Some(props), Some((layer, range))) => crate::type_font_preview::set_paragraphs(app, layer, range, Value::Object(props)),
         _ => crate::type_font_preview::clear_paragraphs(app),
     }
-}
-
-/// The Paragraph panel menu's own commands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, craft::ui::contract::CommandSet)]
-#[command(prefix = "paragraphMenu")]
-pub(crate) enum ParagraphMenuCommand {
-    #[command(label = "Hyphenation...")]
-    Hyphenation,
-}
-
-/// The rows of the Paragraph panel menu, before the dock's own rows.
-pub(crate) fn panel_rows(_app: &PhotocraftApp) -> Vec<PanelRow> {
-    vec![PanelRow::Command(CommandRef::from(ParagraphMenuCommand::Hyphenation))]
-}
-
-/// The states of the menu's commands: its one row is always available.
-pub(crate) fn source_states(app: &PhotocraftApp, name: &'static str) -> std::sync::Arc<crate::app::framework::SourceStates> {
-    crate::app::framework::derived_states(app, name, &(), || vec![(CommandRef::from(ParagraphMenuCommand::Hyphenation), CommandState::new())])
 }
 
 /// Runs a fired command of the Paragraph menu; false for another set's command.

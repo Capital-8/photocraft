@@ -1,5 +1,6 @@
 //! The Hyphenation dialog (#29152) through its panel menu row and its control-channel fields.
 
+use craft::ui::menu::PanelRow;
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, Pos2};
 use egui_kittest::Harness;
@@ -27,7 +28,12 @@ fn text(app: &mut PhotocraftApp) -> LayerId {
 fn open_dialog(app: &mut PhotocraftApp) -> DialogId {
     let entry = crate::panels::registry::entry("paragraph").unwrap();
     let rows = (entry.rows)(app);
-    let [PanelRow::Command(command)] = &rows[..] else { panic!("one row: Hyphenation...") };
+    let hyphenation = CommandRef::from(ParagraphMenuCommand::Hyphenation);
+    let command = rows.iter().find_map(|row| match row {
+        PanelRow::Command(command) if *command == hyphenation => Some(command),
+        _ => None,
+    });
+    let command = command.expect("the Hyphenation... row");
     let ctx = app.ctx().clone();
     assert!((entry.run)(app, &ctx, command));
     top(app)
