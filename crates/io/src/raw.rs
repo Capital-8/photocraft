@@ -127,7 +127,7 @@ pub fn import_raw_tuned(name: &str, bytes: &[u8], tuning: &RawTuning) -> Result<
     import_raw_tuned_inner(name, bytes, tuning, None)
 }
 
-/// [`import_raw_tuned`] from what the open already learned about `bytes` ([`take_kept_decode`],
+/// [`import_raw_tuned`] from what the open already learned about `bytes` ([`preview_decode`],
 /// [`RawDecode::new`]): the same pixels without decoding the file and fitting its look again.
 /// A `decode` of another file is ignored.
 pub fn import_raw_tuned_from(name: &str, bytes: &[u8], tuning: &RawTuning, decode: &RawDecode) -> Result<(ImportResult, bool), IoError> {
@@ -244,18 +244,23 @@ impl RawDecode {
     }
 
     pub fn with_camera_matching(bytes: &[u8], camera_matching: bool) -> Result<RawDecode, IoError> {
+        RawDecode::fingerprinted(bytes, Fingerprint::of(bytes), camera_matching)
+    }
+
+    /// [`Self::with_camera_matching`] for a caller that already has the fingerprint of `bytes`.
+    fn fingerprinted(bytes: &[u8], fingerprint: Fingerprint, camera_matching: bool) -> Result<RawDecode, IoError> {
         let sensor = decode_sensor(bytes, &limits())?;
         let opts = DevelopOptions { limits: limits(), ..Default::default() };
         let look = fitted_look(bytes, &sensor, &opts, camera_matching);
-        Ok(RawDecode::from_parts(bytes, sensor, look, camera_matching))
+        Ok(RawDecode::from_parts(fingerprint, sensor, look, camera_matching))
     }
 
-    fn from_parts(bytes: &[u8], sensor: Sensor, look: Option<CameraLook>, camera_matching: bool) -> RawDecode {
+    fn from_parts(fingerprint: Fingerprint, sensor: Sensor, look: Option<CameraLook>, camera_matching: bool) -> RawDecode {
         let tone_curve = match &look {
             Some(look) => look.tone.as_ref().map(look_knots).unwrap_or_default(),
             None => sensor.tone_curve.clone(),
         };
-        RawDecode { fingerprint: Fingerprint::of(bytes), sensor, look, tone_curve, camera_matching }
+        RawDecode { fingerprint, sensor, look, tone_curve, camera_matching }
     }
 
     pub fn camera_matching(&self) -> bool {
@@ -328,10 +333,50 @@ fn kept() -> std::sync::MutexGuard<'static, Vec<Arc<RawDecode>>> {
 /// Hands over (removes) the decode a default open of exactly `bytes` kept for its dialog, if it
 /// is still there. Whoever takes it owns the sensor data: dropping it frees it.
 pub fn take_kept_decode(bytes: &[u8]) -> Option<Arc<RawDecode>> {
-    let want = Fingerprint::of(bytes);
+    take_kept(Fingerprint::of(bytes))
+}
+
+fn take_kept(want: Fingerprint) -> Option<Arc<RawDecode>> {
     let mut kept = kept();
     let at = kept.iter().position(|d| d.fingerprint == want)?;
     Some(kept.remove(at))
+}
+
+/// The tone curves of the last raws opened for their dialog: a filmstrip raw whose decode is no longer
+/// kept still previews with its curve (2 KB, the sensor data is up to 90 MB) without decoding the file.
+static KEPT_CURVES: Mutex<Vec<(Fingerprint, Vec<[f32; 2]>)>> = Mutex::new(Vec::new());
+
+const KEPT_CURVES_MAX: usize = 256;
+
+fn kept_curves() -> std::sync::MutexGuard<'static, Vec<(Fingerprint, Vec<[f32; 2]>)>> {
+    KEPT_CURVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn kept_curve(want: Fingerprint) -> Option<Vec<[f32; 2]>> {
+    kept_curves().iter().find(|(of, _)| *of == want).map(|(_, curve)| curve.clone())
+}
+
+/// What [`preview_decode`] found for a file.
+pub struct PreviewDecode {
+    /// The file's tone curve ([`RawDecode::tone_curve`]).
+    pub tone_curve: Vec<[f32; 2]>,
+    /// The decode for Open's re-develop, if the open kept it or it was made now.
+    pub decoded: Option<Arc<RawDecode>>,
+}
+
+/// What the dialog's preview of `bytes` needs. It is the decode the open kept (removed, as by
+/// [`take_kept_decode`]); else the curve the open kept, with no decode; else a decode made now.
+/// The whole file is fingerprinted once for all three: the caller is the UI thread.
+pub fn preview_decode(bytes: &[u8]) -> Result<PreviewDecode, IoError> {
+    let want = Fingerprint::of(bytes);
+    let decode = match take_kept(want) {
+        Some(decode) => decode,
+        None => match kept_curve(want) {
+            Some(tone_curve) => return Ok(PreviewDecode { tone_curve, decoded: None }),
+            None => Arc::new(RawDecode::fingerprinted(bytes, want, false)?),
+        },
+    };
+    Ok(PreviewDecode { tone_curve: decode.tone_curve.clone(), decoded: Some(decode) })
 }
 
 /// A fitted look's tone curve as knots for [`photocraft_raw::retone`] (which reads them
@@ -455,7 +500,7 @@ pub fn import_raw_demosaic(name: &str, bytes: &[u8], demosaic: Demosaic) -> Resu
 }
 
 /// [`import_raw_demosaic`] that also keeps the sensor data and the fitted look for the file's
-/// Camera Raw dialog ([`take_kept_decode`]).
+/// Camera Raw dialog ([`preview_decode`]).
 pub fn import_raw_demosaic_keeping(name: &str, bytes: &[u8], demosaic: Demosaic) -> Result<ImportResult, IoError> {
     import_raw_with_inner(name, bytes, &DevelopOptions { limits: limits(), demosaic, ..Default::default() }, true, false)
 }
@@ -590,11 +635,19 @@ fn import_raw_with_inner(name: &str, bytes: &[u8], opts: &DevelopOptions, keep: 
     match develop_fitted(bytes, opts, keep, camera_matching) {
         Ok((dev, kept_parts, matched)) => {
             if let Some((sensor, look)) = kept_parts {
+                let decode = Arc::new(RawDecode::from_parts(Fingerprint::of(bytes), sensor, look, camera_matching));
+                let mut curves = kept_curves();
+                curves.retain(|(of, _)| *of != decode.fingerprint);
+                if curves.len() == KEPT_CURVES_MAX {
+                    curves.remove(0);
+                }
+                curves.push((decode.fingerprint, decode.tone_curve.clone()));
+                drop(curves);
                 let mut kept = kept();
                 if kept.len() == KEPT_MAX {
                     kept.remove(0);
                 }
-                kept.push(Arc::new(RawDecode::from_parts(bytes, sensor, look, camera_matching)));
+                kept.push(decode);
             }
             let matching = if camera_matching { format!(", {CAMERA_MATCH_REQUESTED}") } else { String::new() };
             let summary = format!("{DEVELOPED_NOTE} ({} demosaic, as-shot white balance{matching})", opts.demosaic.id());

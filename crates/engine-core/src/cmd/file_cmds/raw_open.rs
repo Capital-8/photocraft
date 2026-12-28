@@ -251,6 +251,7 @@ fn apply_rgb_settings(s: &mut Session, settings: &CameraRaw) -> Result<()> {
         }
     }
     if !params.is_empty() {
+        params.insert(crate::lens_cmds::OPEN_DEVELOP.into(), Value::Bool(true));
         s.execute("filter.cameraRaw", Value::Object(params))?;
     }
     Ok(())
@@ -267,3 +268,7 @@ mod raw_defaults_spaces_tests;
 #[cfg(test)]
 #[path = "raw_opening_preset_tests.rs"]
 mod raw_opening_preset_tests;
+
+#[cfg(test)]
+#[path = "raw_open_last_filter_tests.rs"]
+mod raw_open_last_filter_tests;
