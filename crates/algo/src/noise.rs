@@ -72,11 +72,11 @@ pub(crate) fn median(src: &Image, out: Rect, radius: f32, threshold: Option<(f32
     let alpha = threshold.is_some_and(|(_, ctx)| ctx.alpha);
     let colours = src.ch - usize::from(alpha);
     let window = out.inflate(r);
-    let holes = alpha && (window.y0..window.y1).any(|y| (window.x0..window.x1).any(|x| transparent(src.get(x, y, colours))));
+    let holes = alpha && (window.y0..window.y1).any(|y| (window.x0..window.x1).any(|x| transparent(src.get(x, y, colours), false)));
     let mut res = match (r >= 2, holes) {
-        (false, _) => median_direct(src, out, r, square, colours, holes),
-        (true, false) => median_ranked::<false>(src, out, r, square, colours),
-        (true, true) => median_ranked::<true>(src, out, r, square, colours),
+        (false, _) => median_direct(src, out, r, square, colours, holes, false),
+        (true, false) => median_ranked::<false>(src, out, r, square, colours, false),
+        (true, true) => median_ranked::<true>(src, out, r, square, colours, false),
     };
     if let Some((t, ctx)) = threshold {
         let joint = if ctx.mode == ColorMode::Multichannel { 0 } else { colours };
@@ -90,9 +90,29 @@ pub(crate) fn median(src: &Image, out: Rect, radius: f32, threshold: Option<(f32
 }
 
 /// Whether a pixel with this alpha is fully transparent. An alpha that is not a number (damaged 32-bit files) is not, so
-/// such a pixel is filtered and is in its own window.
-fn transparent(alpha: f32) -> bool {
-    alpha <= 0.0
+/// such a pixel is filtered and is in its own window. On locked transparency (`locked`) it is transparent.
+fn transparent(alpha: f32, locked: bool) -> bool {
+    alpha <= 0.0 || (locked && alpha.is_nan())
+}
+
+/// On locked transparency, only visible samples vote and the original alpha stays in place.
+pub(crate) fn median_locked(src: &Image, out: Rect, radius: f32, alpha: bool) -> Vec<f32> {
+    let r = radius.max(0.0).round() as i32;
+    if r == 0 {
+        return src.crop(out);
+    }
+    let colours = src.ch - usize::from(alpha);
+    median_ranked_or_direct(src, out, r, colours, alpha)
+}
+
+/// The window selection of [`median_locked`]: the sliding histogram from radius 2 on. With `holes` the channel after the
+/// colours is alpha.
+fn median_ranked_or_direct(src: &Image, out: Rect, r: i32, colours: usize, holes: bool) -> Vec<f32> {
+    match (r >= 2, holes) {
+        (false, _) => median_direct(src, out, r, false, colours, holes, true),
+        (true, false) => median_ranked::<false>(src, out, r, false, colours, true),
+        (true, true) => median_ranked::<true>(src, out, r, false, colours, true),
+    }
 }
 
 /// Puts `original` values back over the medians in `res` (`n` channels per pixel) where they are
@@ -140,8 +160,9 @@ fn disc_rows(r: i32) -> Vec<i32> {
 ///
 /// Filters the first `colours` channels and copies the others. With `HOLES` the channel after them
 /// is alpha, and only samples that are not [`transparent`] are in the histogram, so the middle rank
-/// follows their number.
-fn median_ranked<const HOLES: bool>(src: &Image, out: Rect, r: i32, square: bool, colours: usize) -> Vec<f32> {
+/// follows their number. `locked` (locked transparency) takes the upper middle of an even number
+/// of samples and counts an alpha that is not a number as transparent.
+fn median_ranked<const HOLES: bool>(src: &Image, out: Rect, r: i32, square: bool, colours: usize, locked: bool) -> Vec<f32> {
     let n = src.ch;
     let win = out.inflate(r);
     let (ww, wh) = (win.width() as usize, win.height() as usize);
@@ -152,7 +173,7 @@ fn median_ranked<const HOLES: bool>(src: &Image, out: Rect, r: i32, square: bool
     let ru = r as usize;
     let mut res = if colours < n { src.crop(out) } else { vec![0.0f32; ow * oh * n] };
     let visible: Vec<bool> = if HOLES {
-        (win.y0..win.y1).flat_map(|y| (win.x0..win.x1).map(move |x| (x, y))).map(|(x, y)| !transparent(src.get(x, y, colours))).collect()
+        (win.y0..win.y1).flat_map(|y| (win.x0..win.x1).map(move |x| (x, y))).map(|(x, y)| !transparent(src.get(x, y, colours), locked)).collect()
     } else {
         Vec::new()
     };
@@ -254,7 +275,8 @@ fn median_ranked<const HOLES: bool>(src: &Image, out: Rect, r: i32, square: bool
                     continue;
                 }
                 // The lower middle: the middle itself for the odd number of samples in a whole window.
-                let mid = (count - 1) / 2;
+                // On locked transparency it is the upper middle.
+                let mid = if locked { count / 2 } else { (count - 1) / 2 };
                 while below > mid {
                     if m & (bs - 1) == 0 && below - blocks[(m >> shift) - 1] as usize > mid {
                         below -= blocks[(m >> shift) - 1] as usize;
@@ -276,7 +298,7 @@ fn median_ranked<const HOLES: bool>(src: &Image, out: Rect, r: i32, square: bool
                     }
                 }
                 let o = src.get(out.x0 + ox as i32, out.y0 + oy as i32, c);
-                let mv = if HOLES && count.is_multiple_of(2) && below + hist[m] as usize == mid + 1 {
+                let mv = if HOLES && !locked && count.is_multiple_of(2) && below + hist[m] as usize == mid + 1 {
                     // The upper middle is the next value present.
                     let mut u = m + 1;
                     while hist[u] == 0 {
@@ -300,15 +322,15 @@ fn nearer_middle(original: f32, low: f32, high: f32) -> f32 {
 }
 
 /// [`median`] by selecting the middle of every window's samples. `colours` and `holes` are as in
-/// [`median_ranked`].
-fn median_direct(src: &Image, out: Rect, r: i32, square: bool, colours: usize, holes: bool) -> Vec<f32> {
+/// [`median_ranked`], with `locked` too.
+fn median_direct(src: &Image, out: Rect, r: i32, square: bool, colours: usize, holes: bool, locked: bool) -> Vec<f32> {
     let n = src.ch;
     let offs: Vec<(i32, i32)> = (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).filter(|(dx, dy)| square || dx * dx + dy * dy <= r * r + r).collect();
     let mut vals = Vec::with_capacity(offs.len());
     let mut res = Vec::with_capacity(out.width() as usize * out.height() as usize * n);
     for y in out.y0..out.y1 {
         for x in out.x0..out.x1 {
-            let keep = holes && transparent(src.get(x, y, colours));
+            let keep = holes && transparent(src.get(x, y, colours), locked);
             for c in 0..n {
                 let o = src.get(x, y, c);
                 if keep || c >= colours {
@@ -316,12 +338,14 @@ fn median_direct(src: &Image, out: Rect, r: i32, square: bool, colours: usize, h
                     continue;
                 }
                 vals.clear();
-                vals.extend(offs.iter().filter(|(dx, dy)| !holes || !transparent(src.get(x + dx, y + dy, colours))).map(|(dx, dy)| src.get(x + dx, y + dy, c)));
+                vals.extend(
+                    offs.iter().filter(|(dx, dy)| !holes || !transparent(src.get(x + dx, y + dy, colours), locked)).map(|(dx, dy)| src.get(x + dx, y + dy, c)),
+                );
                 let mid = vals.len() / 2;
                 let even = vals.len().is_multiple_of(2);
                 let (below, m, _) = vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
                 let m = match below.iter().copied().max_by(|a, b| a.total_cmp(b)) {
-                    Some(low) if even => nearer_middle(o, low, *m),
+                    Some(low) if even && !locked => nearer_middle(o, low, *m),
                     _ => *m,
                 };
                 res.push(m);
@@ -372,7 +396,7 @@ mod tests {
             }
             for (r, square) in [2, 3, 7].into_iter().flat_map(|r| [(r, false), (r, true)]) {
                 let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-                let (fast, direct) = (median_ranked::<true>(&img, out, r, square, 3), median_direct(&img, out, r, square, 3, true));
+                let (fast, direct) = (median_ranked::<true>(&img, out, r, square, 3, false), median_direct(&img, out, r, square, 3, true, false));
                 assert_eq!(bits(fast), bits(direct), "kind {kind} r {r} square {square}");
             }
         }
@@ -386,10 +410,15 @@ mod tests {
         for kind in 0..3 {
             let img = noisy(src_rect, kind);
             // A small, a medium and a large window; 9 is the first whose square and disc both hold more than 256 samples.
-            for (r, square) in [2, 3, 9].into_iter().flat_map(|r| [(r, false), (r, true)]) {
-                let expected: Vec<_> = median_direct(&img, out, r, square, 4, false).into_iter().map(f32::to_bits).collect();
-                let fast: Vec<_> = median_ranked::<false>(&img, out, r, square, 4).into_iter().map(f32::to_bits).collect();
-                assert_eq!(fast, expected, "kind {kind} r {r} square {square}");
+            // Locked transparency keeps the last channel as it is and lets only visible pixels vote.
+            for (r, square, locked) in [2, 3, 9].into_iter().flat_map(|r| [(r, false, false), (r, true, false), (r, false, true), (r, true, true)]) {
+                let (expected, fast) = if locked {
+                    (median_direct(&img, out, r, square, 3, true, true), median_ranked::<true>(&img, out, r, square, 3, true))
+                } else {
+                    (median_direct(&img, out, r, square, 4, false, false), median_ranked::<false>(&img, out, r, square, 4, false))
+                };
+                let (expected, fast): (Vec<_>, Vec<_>) = (expected.into_iter().map(f32::to_bits).collect(), fast.into_iter().map(f32::to_bits).collect());
+                assert_eq!(fast, expected, "kind {kind} r {r} square {square} locked {locked}");
             }
         }
     }

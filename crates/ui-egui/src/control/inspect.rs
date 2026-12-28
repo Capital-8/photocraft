@@ -173,10 +173,11 @@ fn describe_prompt(app: &PhotocraftApp, dialogs: &mut Value) {
 /// Snapshot of everything on screen, addressable by id.
 pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
     let screen = ctx.content_rect();
-    // Snap To belongs to the active document (#19610): a document activated in this batch reports its own targets
-    // before the next command or frame syncs them.
+    // Snap To and Pattern Preview belong to the active document (#19610, #32397): a document activated in this batch
+    // reports its own before the next command or frame syncs them.
     let mut view = app.ui.view.clone();
     view.snap_to = view.snap_to_of(app.session.active().map(|st| st.doc.id));
+    view.pattern_preview = crate::view_cmds::pattern_preview_on(app);
     // The framework host's dialogs in their one stack order (top last).
     let mut dialogs = craft::automation::dialogs::inspect(&app.framework.dialogs);
     crate::layer_style::describe_params(app, &mut dialogs);
@@ -207,14 +208,18 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
         crate::state::TaskBarContext::Selection { .. } => crate::tools::selection_task_bar::eligible(app),
         _ => crop || text || image || crate::tools::selection_task_bar::eligible(app),
     };
+    // The comparison draws no task bar but the box of a dropped patch's, so the rect that a bar drew before it began is
+    // not one on screen now (`contextual_task_bar`).
+    let comparing = crate::canvas::compare_split::on(app);
+    let dropped_patch = app.ui.transform.is_none() && crate::cam_transform::active(app);
     let task_bar_rect = app
         .ui
         .task_bar_shown
-        .filter(|_| still)
-        .or_else(|| crate::transform_task_bar::shown_rect(app, app.ctx()))
-        .or_else(|| crate::shape_task_bar::shown_rect(app, app.ctx()))
-        .or_else(|| crate::tools::gradient_task_bar::shown_rect(app, app.ctx()));
-    let frame_bar = if task_bar_rect.is_none() { crate::frame_tool::task_bar::shown(app, ctx) } else { None };
+        .filter(|_| still && !comparing)
+        .or_else(|| crate::transform_task_bar::shown_rect(app, app.ctx()).filter(|_| !comparing || dropped_patch))
+        .or_else(|| crate::shape_task_bar::shown_rect(app, app.ctx()).filter(|_| !comparing))
+        .or_else(|| crate::tools::gradient_task_bar::shown_rect(app, app.ctx()).filter(|_| !comparing));
+    let frame_bar = if task_bar_rect.is_none() && !comparing { crate::frame_tool::task_bar::shown(app, ctx) } else { None };
     let task_bar_rect = task_bar_rect.or_else(|| frame_bar.as_ref().map(|(rect, _)| [rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
     // The contextual task bar's visibility, screen points, and saved location (#10890).
     let mut task_bar = json!({
