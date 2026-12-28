@@ -168,6 +168,9 @@ pub fn playback_params(s: &Session, id: &str, p: &Value) -> Result<Value> {
             object.insert("activeLayer".into(), json!(true));
         }
     }
+    if id == "layer.newFillLayer.gradient" {
+        crate::gradient_fill_cmds::played_new_layer(&mut p);
+    }
     if id == "type.create" && (p.get("xPercent").is_some() || p.get("yPercent").is_some()) {
         if p.get("box").is_some() || p.get("x").is_some() || p.get("y").is_some() {
             return Err(bad(id, "recorded type position cannot mix percentages with pixel coordinates or a box"));
