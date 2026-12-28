@@ -207,30 +207,30 @@ fn a_document_tagged_with_the_working_space_opens_on_working() {
     assert_eq!(Value::from(shown), json!("working"));
 }
 
-/// Documents the specification does not cover (32-bit Gray, Duotone) keep opening on the choice
-/// last confirmed on one of them, as they did before. An OK on a measured document does not erase it.
+/// Documents the specification does not cover keep opening on a remembered choice: 32-bit Gray on the pick shared by
+/// Gray documents, Duotone on the one last confirmed on a Duotone document, which an OK elsewhere does not erase.
 #[test]
 fn documents_outside_the_specification_keep_the_remembered_choice() {
+    let duotone = json!({"type": "duotone", "inks": [{"name": "Black"}, {"name": "Orange", "color": "#ff8000"}]});
     let mut app = app_with(Some("image.mode.grayscale"));
     let ctx = app.ctx().clone();
-    app.run("image.mode.bits32", json!({})).unwrap();
+    app.run("image.mode.duotone", duotone.clone()).unwrap();
     let (id, _) = opens_on(&mut app);
     app.framework.dialogs.set_json_field(&ctx, id, "profile", json!("sgray")).unwrap();
     confirm(&mut app, id);
-    // An OK on a document whose opening is specified remembers nothing for the others.
+    // OKs on documents whose opening is specified: an Indexed one, then a Gray one.
+    new_document(&mut app, Some("image.mode.indexedColor"));
+    let (id, _) = opens_on(&mut app);
+    confirm(&mut app, id);
     new_document(&mut app, Some("image.mode.grayscale"));
     let (id, _) = opens_on(&mut app);
     app.framework.dialogs.set_json_field(&ctx, id, "profile", json!("dot-gain-20-compat")).unwrap();
     confirm(&mut app, id);
-    for mode in ["image.mode.bits32", "image.mode.duotone"] {
+    for (mode, params, wanted) in [("image.mode.bits32", json!({}), "dot-gain-20-compat"), ("image.mode.duotone", duotone, "sgray")] {
         new_document(&mut app, Some("image.mode.grayscale"));
-        if mode == "image.mode.duotone" {
-            app.run(mode, json!({"type": "duotone", "inks": [{"name": "Black"}, {"name": "Orange", "color": "#ff8000"}]})).unwrap();
-        } else {
-            app.run(mode, json!({})).unwrap();
-        }
+        app.run(mode, params).unwrap();
         let (id, shown) = opens_on(&mut app);
-        assert_eq!(shown, "sgray", "{mode}: opens on the choice last confirmed on such a document");
+        assert_eq!(shown, wanted, "{mode}: opens on the remembered choice");
         app.framework.dialogs.cancel_by_id(&ctx, id);
     }
 }
