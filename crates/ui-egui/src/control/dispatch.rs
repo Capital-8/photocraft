@@ -378,6 +378,9 @@ fn shell_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRequ
             {
                 return Some(err(format!("no document {d}")));
             }
+            // A file opened next in the same batch, with no frame in between, starts with this document's Snap To
+            // targets and Pattern Preview (#19610, #32397).
+            crate::view_cmds::sync_snap_to(app);
             Reply::from_result(crate::menus::invoke(app, ctx, "window.newWindowForDocument", json!({})))
         }
         "ui.window.close" => {
@@ -696,19 +699,23 @@ impl ToolSet {
         if let Some(sides) = self.frame_sides {
             app.ui.frame_tool.sides = sides;
         }
+        if let Some(t) = self.tool {
+            crate::tool_memory::select(app, t);
+            // Each tool keeps its own brush (#218), so switch it in before `brushSize`
+            // sets the new tool's size.
+            crate::paint_mouse::sync_tool_brush(app);
+        }
         if let Some(stroke) = &self.shape_stroke {
+            // A preceding request can have changed the tool before frame reconciliation.
+            if app.ui.tool_options.needs_shape_stroke_sync(app.ui.tool) {
+                app.ui.tool_options.sync_shape_stroke(app.ui.tool);
+            }
             if let Some(stroke) = stroke {
                 app.ui.tool_options.stroke_width = stroke.width;
                 app.ui.tool_options.shape_stroke = crate::shape_stroke_ui::StrokeOptions::from(stroke);
             } else {
                 app.ui.tool_options.stroke_width = 0.0;
             }
-        }
-        if let Some(t) = self.tool {
-            crate::tool_memory::select(app, t);
-            // Each tool keeps its own brush (#218), so switch it in before `brushSize`
-            // sets the new tool's size.
-            crate::paint_mouse::sync_tool_brush(app);
         }
         if let Some(value) = self.use_aligned_rendering {
             app.ui.tool_options.align_edges = value;
@@ -907,7 +914,10 @@ fn shape_stroke_param(app: &PhotocraftApp, p: &Value) -> std::result::Result<Opt
             return Err(format!("unknown shapeStroke field `{key}`"));
         }
     }
-    let o = &app.ui.tool_options;
+    // Parse against the destination group's options without mutating either group before validation succeeds.
+    let mut destination = (*app.ui.tool_options).clone();
+    destination.sync_shape_stroke(tool_param(p)?.unwrap_or(app.ui.tool));
+    let o = &destination;
     let base = o.shape_stroke.stroke(o.stroke_width, photocraft_doc::Fill::Solid(photocraft_doc::Color::BLACK));
     Ok(Some(photocraft_engine::vector_cmds::parse_stroke(v, Some(base), photocraft_doc::Color::BLACK)?))
 }
