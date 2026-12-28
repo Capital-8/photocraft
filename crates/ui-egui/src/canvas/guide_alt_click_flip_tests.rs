@@ -1,5 +1,5 @@
 //! #19588: ⌥-click turns a guide to the other orientation at its own number, wherever along the guide the click
-//! lands, and leaves the turned guide selected. The single "Edit Guide" step is in `guide_select`'s tests.
+//! lands, and leaves the turned guide selected. The single "Drag Guide" step is in `guide_select`'s tests.
 
 use egui::Modifiers;
 use serde_json::json;
@@ -44,4 +44,17 @@ fn alt_click_keeps_the_guides_number_wherever_the_click_lands() {
         assert_eq!(guides(&app), (vec![50.0, 30.0], vec![]), "the horizontal guide at y 30, clicked at x {x}, turns at x 30");
         assert_eq!(guide_select::selected(&app), Some((true, 1)));
     }
+}
+
+/// #26787: a board's guide turned off the board becomes a canvas guide, and shows though Canvas Guides was off.
+#[test]
+fn a_guide_turned_off_its_board_stays_shown() {
+    let mut app = app();
+    app.run("layer.new.artboard", json!({"rect": [40, 60, 100, 30]})).unwrap();
+    app.sync_views();
+    let ctx = app.ctx().clone();
+    crate::menus::invoke(&mut app, &ctx, "view.show.canvasGuides", json!({"on": false})).unwrap();
+    alt_click(&mut app, 50.0, 75.0);
+    assert_eq!(guides(&app), (vec![], vec![30.0, 50.0]));
+    assert_eq!(guide_select::selected(&app), Some((false, 1)), "the turned guide is shown and selected");
 }

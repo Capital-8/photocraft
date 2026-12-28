@@ -1,6 +1,6 @@
 //! #19661: the Properties panel menu of a Vibrance layer lists Auto-Select Parameter (a check item, off) and Reset
 //! <kind> before the dock's own rows. Reset is greyed while the layer holds its defaults and otherwise resets it as
-//! one history state; Auto-Select Parameter on gives the Vibrance field the keyboard focus when the layer is
+//! one history state; Auto-Select Parameter on gives the first field of its editor the keyboard focus when the layer is
 //! selected, off leaves the focus alone.
 
 use craft::ui::menu::PanelRow;
@@ -53,7 +53,7 @@ fn fire(app: &mut PhotocraftApp, command: &CommandRef) {
 
 fn vibrance_values(app: &PhotocraftApp, id: u64) -> (f32, f32) {
     match &app.session.active().unwrap().doc.layer(LayerId(id)).unwrap().content {
-        LayerContent::Adjustment(Adjustment::Vibrance { vibrance, saturation }) => (*vibrance, *saturation),
+        LayerContent::Adjustment(Adjustment::Vibrance { vibrance, saturation, .. }) => (*vibrance, *saturation),
         other => panic!("{other:?}"),
     }
 }
@@ -114,11 +114,16 @@ fn reselect(h: &mut Harness<'static, Box<PhotocraftApp>>, ink: u64, vibrance: u6
     h.run_steps(6);
 }
 
-/// Whether a field of the Vibrance editor (a node labelled Vibrance or Saturation inside the Properties pane) holds
-/// the keyboard focus.
+/// Whether a field of the Vibrance editor (a node labelled `label`, such as Temperature, Vibrance or Saturation, inside
+/// the Properties pane) holds the keyboard focus.
 fn editor_field_focused(h: &Harness<'static, Box<PhotocraftApp>>, label: &str) -> bool {
     let pane = h.get_by_role_and_label(Role::TabPanel, "Properties").rect();
     h.query_all_by_label(label).any(|node| node.is_focused() && pane.contains_rect(node.rect()))
+}
+
+/// Whether any field of the Vibrance editor holds the keyboard focus.
+fn any_field_focused(h: &Harness<'static, Box<PhotocraftApp>>) -> bool {
+    ["Temperature", "Tint", "Vibrance", "Saturation"].into_iter().any(|label| editor_field_focused(h, label))
 }
 
 #[test]
@@ -126,19 +131,19 @@ fn auto_select_parameter_on_focuses_the_vibrance_field_on_selection_and_off_focu
     let (app, ink, vibrance) = vibrance_app();
     let mut h = harness(app);
     reselect(&mut h, ink, vibrance);
-    assert!(!editor_field_focused(&h, "Vibrance") && !editor_field_focused(&h, "Saturation"), "off: no field takes the focus");
+    assert!(!any_field_focused(&h), "off: no field takes the focus");
 
     fire(h.state_mut(), &auto_select());
     assert_eq!(state(h.state(), &auto_select()).is_checked(), Some(true), "the entry shows it on");
     h.run_steps(4);
-    assert!(!editor_field_focused(&h, "Vibrance"), "turning it on moves no focus by itself");
+    assert!(!any_field_focused(&h), "turning it on moves no focus by itself");
     reselect(&mut h, ink, vibrance);
-    assert!(editor_field_focused(&h, "Vibrance"), "on: selecting the layer focuses its Vibrance field");
+    assert!(editor_field_focused(&h, "Temperature"), "on: selecting the layer focuses the first field of its editor");
 
     fire(h.state_mut(), &auto_select());
     h.run_steps(2);
     reselect(&mut h, ink, vibrance);
-    assert!(!editor_field_focused(&h, "Vibrance") && !editor_field_focused(&h, "Saturation"), "off again: no field takes the focus");
+    assert!(!any_field_focused(&h), "off again: no field takes the focus");
 }
 
 #[test]
@@ -156,8 +161,8 @@ fn a_selection_made_while_the_shell_hides_the_dock_does_not_move_the_focus_later
     h.run_steps(4);
     h.state_mut().ui.view.screen_mode = craft::ui::shell::ScreenMode::Standard;
     h.run_steps(8);
-    assert!(!editor_field_focused(&h, "Vibrance"), "the panel coming back is not a selection");
+    assert!(!any_field_focused(&h), "the panel coming back is not a selection");
 
     reselect(&mut h, ink, vibrance);
-    assert!(editor_field_focused(&h, "Vibrance"), "a selection with the panel shown still focuses the field");
+    assert!(editor_field_focused(&h, "Temperature"), "a selection with the panel shown still focuses the field");
 }
