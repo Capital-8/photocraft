@@ -426,7 +426,7 @@ pub(crate) fn is_enabled_after_transform(app: &PhotocraftApp, id: &str) -> bool 
         return true;
     }
     // Pattern Preview is greyed in a document with artboards (#32399). While it is on it can still be turned off there.
-    if id == "view.patternPreview" && !app.ui.view.pattern_preview && app.session.active().is_some_and(|st| st.doc.has_artboards()) {
+    if id == "view.patternPreview" && !crate::view_cmds::pattern_preview_on(app) && app.session.active().is_some_and(|st| st.doc.has_artboards()) {
         return false;
     }
     // Rulers, Flip Horizontal, Pattern Preview, Extras and Pixel Aspect Ratio are greyed with no document open (#19551).
@@ -781,6 +781,10 @@ pub(super) fn translated_menu_label(lang: crate::i18n::Lang, id: &str, label: &s
     if id == "edit.fade" {
         return translated_fade_label(lang, label);
     }
+    // The name of the filter it repeats, as the filter's own entry reads (#30205).
+    if id == "filter.lastFilter" && label != LAST_FILTER {
+        return translated_last_filter_name(lang, label);
+    }
     // The command's own translation names Free Transform; Free Transform Points is the label's (#16902).
     if id == "edit.freeTransform" && label == super::items::FREE_TRANSFORM_POINTS {
         return crate::i18n::tr(lang, label).to_string();
@@ -799,6 +803,36 @@ pub(super) fn translated_fade_label(lang: crate::i18n::Lang, label: &str) -> Str
     match label.strip_prefix("Fade ").and_then(|l| l.strip_suffix('…')) {
         Some(step) => crate::i18n::tr_id(lang, "edit.fade", "Fade…").replace('…', &format!(" {step}…")),
         None => crate::i18n::tr_id(lang, "edit.fade", label).to_string(),
+    }
+}
+
+/// Filter › Last Filter's own label, before any filter has run.
+const LAST_FILTER: &str = "Last Filter";
+
+/// The filter Last Filter repeats, as its entry reads in English (#30205): the filter's name without its ellipsis
+/// ("Gaussian Blur", "Filter Gallery"), or "Last Filter" before any filter has run.
+pub(super) fn last_filter_name(app: &crate::PhotocraftApp) -> String {
+    photocraft_engine::filters::last_filter(&app.session)
+        .and_then(|(id, _)| photocraft_engine::commands::find(&id))
+        .map_or_else(|| LAST_FILTER.into(), |spec| spec.label.trim_end_matches('…').to_string())
+}
+
+/// The English filter `name` of the Last Filter entry in `lang`: the label of the filter's command, translated by the
+/// command id (so a name without an ellipsis, like Clouds, and an `@id`-only entry translate too), without its ellipsis.
+fn translated_last_filter_name(lang: crate::i18n::Lang, name: &str) -> String {
+    let spec = photocraft_engine::command_specs().iter().find(|spec| spec.id.starts_with("filter.") && spec.label.trim_end_matches('…') == name);
+    match spec {
+        Some(spec) => crate::i18n::tr_id(lang, spec.id, spec.label).trim_end_matches('…').to_string(),
+        None => crate::i18n::tr(lang, name).to_string(),
+    }
+}
+
+/// Filter › Last Filter's label as the menus show it, translated (#30205). The selection right-click menu shows the same.
+pub fn last_filter_label(app: &crate::PhotocraftApp) -> String {
+    let lang = crate::i18n::current();
+    match last_filter_name(app).as_str() {
+        LAST_FILTER => crate::i18n::tr_id(lang, "filter.lastFilter", LAST_FILTER).to_string(),
+        name => translated_last_filter_name(lang, name),
     }
 }
 
