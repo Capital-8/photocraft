@@ -230,6 +230,9 @@ pub(crate) fn decode_comps(resource: Option<&[u8]>, doc: &Document) -> (Vec<Laye
         // came before (#8093). Only comps that capture visibility take that inherited value; the
         // Last Document State entry (comp 0) and the others keep what the entry says.
         let mut inherited = true;
+        // Rejected offsets are counted and reported once per layer: a warning per setting, each
+        // carrying the layer's name, grew with name length × settings.
+        let mut out_of_range = 0usize;
         for s in settings {
             let resolved = s.visible.unwrap_or(inherited);
             if s.comps.iter().any(|id| *id != 0) {
@@ -239,10 +242,7 @@ pub(crate) fn decode_comps(resource: Option<&[u8]>, doc: &Document) -> (Vec<Laye
                 (Some(h), Some(o)) => {
                     let p = offset_position(h, o);
                     if p.is_none() {
-                        warnings.push(format!(
-                            "layer \"{}\": layer comp position offset ({}, {}) is out of range; that position was not imported",
-                            l.name, o.0, o.1
-                        ));
+                        out_of_range += 1;
                     }
                     p
                 }
@@ -257,6 +257,10 @@ pub(crate) fn decode_comps(resource: Option<&[u8]>, doc: &Document) -> (Vec<Laye
                 }
                 c.states.push(CompLayerState { layer: l.id, visible, position, appearance: None });
             }
+        }
+        if out_of_range > 0 {
+            let name: String = l.name.chars().take(64).collect();
+            warnings.push(format!("layer \"{name}\": {out_of_range} layer comp position offset(s) are out of range; those positions were not imported"));
         }
     }
     let last = (!last.states.is_empty()).then_some(last);
@@ -286,12 +290,12 @@ pub fn write_comps_resource(doc: &Document) -> Option<Vec<u8>> {
     Some(VersionedDescriptor::new(d).to_bytes())
 }
 
-fn setting_value(ids: &[u32], st: Option<&CompLayerState>, here: Option<(i32, i32)>) -> Value {
+fn setting_value(ids: &[u32], st: Option<&CompLayerState>, here: Option<(i32, i32)>, hide_uncaptured: bool) -> Value {
     let mut s = obj("null");
+    if let Some(v) = st.map_or_else(|| hide_uncaptured.then_some(false), |state| state.visible) {
+        s = s.with("enab", Value::Boolean(v));
+    }
     if let Some(st) = st {
-        if let Some(v) = st.visible {
-            s = s.with("enab", Value::Boolean(v));
-        }
         // A position whose offset from the layer does not fit an `i32` (e.g. from a `.pcraft`
         // file) is left out rather than wrapped: the comp then records no position (#1017).
         if let (Some((x, y)), Some((hx, hy))) = (st.position, here)
@@ -303,14 +307,17 @@ fn setting_value(ids: &[u32], st: Option<&CompLayerState>, here: Option<(i32, i3
     Value::Descriptor(s.with("compList", Value::List(ids.iter().map(|i| Value::Integer(*i as i32)).collect())))
 }
 
-/// The `cmls` item data for one layer (None when the document has no comps).
-pub fn write_cmls(comps: &[LayerComp], last: Option<&LayerComp>, l: &Layer, psd_id: u32) -> Option<Vec<u8>> {
+/// The `cmls` item data for one layer (None when the document has no comps). A visibility comp
+/// with no state for a document layer writes it as hidden. `in_document` is false for a layer
+/// only the export has (a frame's "Frame Image" group and "Frame Stroke" border): no comp can
+/// record it, and it shows and hides with the frame group above it.
+pub fn write_cmls(comps: &[LayerComp], last: Option<&LayerComp>, l: &Layer, psd_id: u32, in_document: bool) -> Option<Vec<u8>> {
     if comps.is_empty() {
         return None;
     }
     let here = layer_position(l);
-    let mut settings: Vec<Value> = comps.iter().map(|c| setting_value(&[c.id], c.state(l.id), here)).collect();
-    settings.push(setting_value(&[0], last.and_then(|c| c.state(l.id)), here));
+    let mut settings: Vec<Value> = comps.iter().map(|c| setting_value(&[c.id], c.state(l.id), here, c.apply_visibility && in_document)).collect();
+    settings.push(setting_value(&[0], last.and_then(|c| c.state(l.id)), here, false));
     let origin = obj("null").with("Hrzn", Value::Double(0.0)).with("Vrtc", Value::Double(0.0));
     let d = Descriptor::new("null")
         .with("origFXRefPoint", Value::Descriptor(origin))
@@ -393,7 +400,7 @@ mod tests {
         // `list` is a length-4 string id, as Photoshop writes it, never a code.
         assert!(res.windows(8).any(|w| w == b"\0\0\0\x04list"));
         assert!(!res.windows(8).any(|w| w == b"\0\0\0\0list"));
-        let cm = write_cmls(&d.layer_comps, None, d.layer(lid).unwrap(), 3).unwrap();
+        let cm = write_cmls(&d.layer_comps, None, d.layer(lid).unwrap(), 3, true).unwrap();
         // Attach as Photoshop would: shmd with cmls plus another item.
         let mut raw = vec![(*b"shmd", write_shmd(&[MetadataItem::new(*b"cust", vec![1, 2])]))];
         set_cmls(&mut raw, Some(cm));
@@ -548,12 +555,12 @@ mod tests {
             states: vec![CompLayerState { layer: l.id, visible: Some(false), position, appearance: None }],
         };
         for p in [(i32::MIN, 0), (0, i32::MIN)] {
-            let cm = write_cmls(&[comp(Some(p))], None, &l, 1).unwrap();
+            let cm = write_cmls(&[comp(Some(p))], None, &l, 1, true).unwrap();
             let s = parse_cmls(&cm).unwrap();
             assert_eq!(s[0], Setting { comps: vec![1], visible: Some(false), offset: None }, "{p:?}");
         }
         // Control: an ordinary position is written as its offset from the layer origin.
-        let cm = write_cmls(&[comp(Some((10, 1)))], None, &l, 1).unwrap();
+        let cm = write_cmls(&[comp(Some((10, 1)))], None, &l, 1, true).unwrap();
         assert_eq!(parse_cmls(&cm).unwrap()[0].offset, Some((6, -3)));
     }
 }
