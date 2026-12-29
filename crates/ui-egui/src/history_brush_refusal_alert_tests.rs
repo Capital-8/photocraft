@@ -59,6 +59,51 @@ fn a_hidden_a_locked_and_a_group_layer() {
     refused_by_command(&mut app, HISTORY_BRUSH_GROUP);
 }
 
+/// #33975: the press painted on the active one of the selected layers without a word.
+#[test]
+fn several_selected_layers_until_one_is_selected() {
+    let mut app = app(Tool::HistoryBrush);
+    let painted = active(&app);
+    app.run("layer.new.layer", json!({})).unwrap();
+    let empty = active(&app);
+    // Row 2 holds the painted layer, so only the selection can refuse the press.
+    app.run("history.setSource", json!({"state": 2})).unwrap();
+    app.run("layer.select", json!({"layers": [empty, painted]})).unwrap();
+    app.sync_views();
+    let doc = std::sync::Arc::clone(&app.session.active().unwrap().doc);
+    assert_alert(&mut app, "Could not use the history brush because more than one layer is selected.");
+    assert!(std::sync::Arc::ptr_eq(&doc, &app.session.active().unwrap().doc), "nothing painted");
+
+    app.run("layer.select", json!({"layer": painted})).unwrap();
+    app.sync_views();
+    let before = steps(&app);
+    stroke(&mut app);
+    assert!(alerts(&app).is_empty(), "{:?}", alerts(&app));
+    assert_eq!(steps(&app), before + 1, "one selected layer paints");
+}
+
+/// Not measured (#33975): a hidden or locked active layer keeps its own alert when several layers are selected.
+#[test]
+fn several_selected_layers_keep_the_hidden_and_lock_alerts() {
+    for (prop, expected) in [("visible", HISTORY_BRUSH_HIDDEN), ("locked", HISTORY_BRUSH_LOCKED)] {
+        let mut app = app(Tool::HistoryBrush);
+        let painted = active(&app);
+        app.run("layer.new.layer", json!({})).unwrap();
+        let empty = active(&app);
+        app.run("history.setSource", json!({"state": 2})).unwrap();
+        app.run("layer.select", json!({"layers": [empty, painted]})).unwrap();
+        if prop == "visible" {
+            let target = active(&app);
+            app.run("layer.setProps", json!({"layer": target, "visible": false})).unwrap();
+        } else {
+            app.run("layer.lockLayers", json!({"all": true})).unwrap();
+        }
+        app.sync_views();
+        assert!(app.session.active().unwrap().selected_layers().len() > 1, "several layers stay selected");
+        assert_alert(&mut app, expected);
+    }
+}
+
 /// Also with Lock All: the command resolves the source before the layer's locks, so the press refuses the same way.
 #[test]
 fn the_canvas_size_changed_with_and_without_lock_all() {
