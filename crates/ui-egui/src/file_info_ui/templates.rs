@@ -10,7 +10,7 @@ use photocraft_doc::DocId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{COMMAND, FileInfoDialog, Label, Notice, NoticeLayout, Pages, PhotocraftApp, Tone, command_params, initial_fields};
+use super::{COMMAND, FileInfoDialog, Label, Notice, NoticeLayout, Pages, PhotocraftApp, Tone, draft_params, initial_fields};
 
 const IMPORT: &str = "file.fileInfo.importOptions";
 const LAST_TEMPLATE: SaveKey = SaveKey::new("photocraft.fileInfo.template");
@@ -155,8 +155,8 @@ impl State {
         }
     }
 
-    fn operation(&self, fields: &DialogFields, action: &str) -> Value {
-        let mut operation = json!({"action":action,"fields":command_params(fields)});
+    fn operation(&self, opening: &DialogFields, fields: &DialogFields, action: &str) -> Value {
+        let mut operation = json!({"action":action,"fields":draft_params(opening, self.packet.as_ref(), fields)});
         if let Some(packet) = &self.packet {
             operation["base"] = json!(packet.as_ref());
         }
@@ -293,7 +293,7 @@ fn choose(app: &mut PhotocraftApp, owner: Owner, choice: Choice) -> Result<(), S
             })?;
         }
         Choice::Export => {
-            let operation = dialog.templates.operation(&dialog.fields, "export");
+            let operation = dialog.templates.operation(&dialog.opening, &dialog.fields, "export");
             // Directory creation is a write, independently authorized before the native picker.
             // The eventual destination file is authorized again in the deferred export below.
             authorize(app, owner, &json!({"template":{"action":"export","path":folder}}))?;
@@ -376,7 +376,7 @@ pub(super) fn take(app: &mut PhotocraftApp) {
 fn import(app: &mut PhotocraftApp, owner: Owner, packet: &str, mode: &str) -> Result<(), String> {
     let changed = || tl!("The File Info dialog changed. Choose the template again.").to_owned();
     let dialog = app.framework.dialogs.get_by_id::<FileInfoDialog>(owner.id).filter(|_| current(app, owner)).ok_or_else(changed)?;
-    let mut operation = dialog.templates.operation(&dialog.fields, "apply");
+    let mut operation = dialog.templates.operation(&dialog.opening, &dialog.fields, "apply");
     operation["packet"] = json!(packet);
     operation["mode"] = json!(mode);
     // The first import merges over the document's packet as it is now, so only what the user changed
@@ -384,12 +384,7 @@ fn import(app: &mut PhotocraftApp, owner: Owner, packet: &str, mode: &str) -> Re
     // Later ones merge over the draft's own packet.
     let base = match dialog.templates.imports.0.first() {
         Some(first) => first.base.clone(),
-        None => {
-            if let Some(sent) = operation["fields"].as_object_mut() {
-                sent.retain(|key, _| dialog.fields.text(key) != dialog.opening.text(key));
-            }
-            app.session.documents().iter().find(|state| state.doc.id == owner.document).and_then(|state| state.doc.metadata.xmp.clone())
-        }
+        None => app.session.documents().iter().find(|state| state.doc.id == owner.document).and_then(|state| state.doc.metadata.xmp.clone()),
     };
     let result = run(app, owner, operation)?;
     let merged = result["packet"].as_str().ok_or_else(|| tl!("The metadata template has no packet.").to_owned())?;

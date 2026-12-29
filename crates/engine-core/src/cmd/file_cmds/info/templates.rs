@@ -2,7 +2,7 @@
 use craft_metadata::xmp_templates::{self, TemplateMode, TemplatePacket};
 use serde_json::{Value, json};
 
-use super::{EMPTY_PACKET, EngineError, Result, Session, read_file_info, write_file_info};
+use super::{EMPTY_PACKET, EngineError, Result, Session, write_file_info};
 
 pub use craft_metadata::xmp_templates::MAX_TEMPLATE_BYTES;
 
@@ -374,7 +374,7 @@ pub(super) fn operation(session: &Session, operation: &Value) -> Result<Value> {
             let mode = text(operation, "mode")?.unwrap_or("replaceAll");
             let base = if mode == "replaceAll" { String::new() } else { current_packet(session, operation)? };
             let packet = merge_template(&base, &template, mode)?;
-            let mut reply = json!({"fields":read_file_info(Some(&packet)),"packet":packet});
+            let mut reply = json!({"fields":super::packet_file_info(Some(&packet)),"packet":packet});
             // The read-only pages of the merged metadata, with the document's own EXIF.
             let exif = session.active().ok_or(EngineError::NoDocument)?.doc.metadata.exif.as_deref().map(Vec::as_slice);
             if let Value::Object(reply) = &mut reply {
