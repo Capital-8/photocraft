@@ -6,29 +6,39 @@
 //! Only files picked in File › Open or dropped on the window ask. `file.open {"path"}` from a
 //! script or agent never opens a dialog: it opens at the drawing's own size, or at `"svgScale"` ×
 //! it. The drawing's size is read in a background job, like the open itself, so a large file
-//! doesn't hold up the window. The dialog is an ordinary one in the UI state, so `ui.inspect`,
-//! `ui.dialog.set` and `ui.dialog.confirm` drive it.
+//! doesn't hold up the window. The dialog is a hosted parameter dialog (one per file), so
+//! `ui.inspect`, `ui.dialog.set` and `ui.dialog.confirm` drive it; only Width and Height can be set:
+//! the file and the measured size are fixed when it opens.
 //!
 //! OK opens only the version of the file whose size was read: a file that changed meanwhile is
 //! read again and asks again. A dropped file's tab stays by the tabs it was dropped between when
 //! others close before it opens ([`DropSlot`]).
 
+use craft::ui::contract::Bind;
+use craft::ui::dialog::DialogId;
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::runtime::env::Label;
 use photocraft_doc::DocId;
 use photocraft_engine::Session;
 use photocraft_engine::jobs::{OpenSource, SourceFingerprint};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
-use crate::state::DialogKind;
 
-const MARK: &str = "__svgOpen";
-/// The drawing's own size in px.
-const NATURAL: &str = "__natural";
-/// The tab slot a dropped file goes to (a [`DropSlot`]).
-const SLOT: &str = "__slot";
+/// The dialog's key.
+pub const KEY: &str = "file.open.svg";
+const WIDTH: &str = "width";
+const HEIGHT: &str = "height";
+/// The drawing's own width and height in px: kept in the dialog's values, which no request can set.
+const NATURAL_WIDTH: &str = "naturalWidth";
+const NATURAL_HEIGHT: &str = "naturalHeight";
+/// The file the dialog opens.
+const PATH: &str = "path";
+/// The tab slot a dropped file goes to (a [`DropSlot`] as JSON text).
+const SLOT: &str = "slot";
 /// The version of the file whose size was read ([`stamp`]).
-const SOURCE: &str = "__source";
+const SOURCE: &str = "source";
 /// The job that reads a drawing's size before the dialog opens.
 pub const MEASURE_JOB: &str = "file.open.svgSize";
 
@@ -69,6 +79,14 @@ pub struct Measure {
     pub changed: bool,
 }
 
+/// A dropped SVG's tab slot follows the tabs closed while the worker `job` was opening it.
+pub(crate) fn follow_slot(app: &mut PhotocraftApp, job: photocraft_engine::jobs::JobId, tab: &mut crate::jobs_ui::OpenTab) {
+    if let Some(at) = app.svg_open_slots.iter().position(|(open, _)| *open == job) {
+        let (_, slot) = app.svg_open_slots.remove(at);
+        tab.slot = Some(slot.now(&app.session));
+    }
+}
+
 /// A file's version as the dialog keeps it.
 fn stamp(source: &SourceFingerprint) -> String {
     format!("{source:?}")
@@ -83,8 +101,14 @@ fn changed_message() -> String {
     tl!("The file changed on disk. Check the size again.").to_string()
 }
 
-pub fn owns(fields: &Map<String, Value>) -> bool {
-    fields.contains_key(MARK)
+/// Whether the hosted dialog with `key` is this one.
+pub fn owns(key: &str) -> bool {
+    key == KEY
+}
+
+/// The file the open Open SVG dialog `id` opens, for judging automation's answer as `file.open`.
+pub(crate) fn path_of(app: &PhotocraftApp, id: DialogId) -> Option<String> {
+    app.framework.dialogs.get_by_id::<HostedParamDialog>(id)?.fields().text(PATH).map(str::to_owned)
 }
 
 /// Does opening the file at `path` from File › Open or a drop ask for its size?
@@ -125,7 +149,7 @@ fn measure(app: &mut PhotocraftApp, path: &str, slot: Option<DropSlot>, changed:
     }
     let p = path.to_string();
     let work = move |_: &photocraft_engine::jobs::JobCtx| read(&p);
-    let apply = |_: &mut Session, (w, h, source): (f32, f32, String)| Ok(json!([w, h, source]));
+    let apply = |_: &mut photocraft_engine::CoreSession, (w, h, source): (f32, f32, String)| Ok(json!([w, h, source]));
     let label = crate::i18n::fmt(tl!("Reading {name}"), &[("name", &crate::file_open::display_name(path))]);
     match app.session.start_job(MEASURE_JOB, json!({"path": path}), &label, false, work, apply).map_err(|e| e.to_string())? {
         photocraft_engine::jobs::Started::Done(v) => finish_measure(app, path, slot, changed, Ok(&v)),
@@ -174,27 +198,42 @@ fn finish_measure(app: &mut PhotocraftApp, path: &str, slot: Option<DropSlot>, c
 }
 
 fn open_dialog(app: &mut PhotocraftApp, path: &str, slot: Option<DropSlot>, (w, h): (f32, f32), source: &str, changed: bool) {
-    let mut f = Map::new();
-    f.insert(MARK.into(), json!(true));
-    f.insert("__command".into(), json!("file.open"));
-    f.insert("__label".into(), json!(tl!("Open SVG")));
-    f.insert("path".into(), json!(path));
-    f.insert(NATURAL.into(), json!([w, h]));
-    f.insert(SOURCE.into(), json!(source));
-    if changed {
-        f.insert("__error".into(), json!(changed_message()));
+    let (width, height) = (f64::from(w).round().max(1.0), f64::from(h).round().max(1.0));
+    let mut fields = DialogFields::from_pairs([
+        (WIDTH, FieldValue::Number(width)),
+        (HEIGHT, FieldValue::Number(height)),
+        (NATURAL_WIDTH, FieldValue::Number(f64::from(w))),
+        (NATURAL_HEIGHT, FieldValue::Number(f64::from(h))),
+        (PATH, FieldValue::Text(path.to_string())),
+        (SOURCE, FieldValue::Text(source.to_string())),
+    ]);
+    if let Some(text) = slot.and_then(|slot| serde_json::to_string(&slot).ok()) {
+        fields.set(SLOT, FieldValue::Text(text));
     }
-    if let Some(slot) = slot {
-        f.insert(SLOT.into(), json!(slot));
+    let max = f64::from(photocraft_io::svg::MAX_SIDE);
+    let dialog = HostedParamDialog::new(app.ctx(), KEY, fields, move |fields| {
+        let size = |key: &'static str, label: Label, default: f64, follow: fn(&mut DialogFields)| {
+            Param::new(key, label, ParamKind::number(Some(1.0), Some(max), default, 1.0, 0)).on_change(follow)
+        };
+        // Proportions are kept: Width and Height move together.
+        let rows = vec![
+            size(WIDTH, tl!("Width").into(), width, |f| keep_proportions(f, WIDTH, HEIGHT)),
+            size(HEIGHT, tl!("Height").into(), height, |f| keep_proportions(f, HEIGHT, WIDTH)),
+        ];
+        ParamDialog::command(KEY, tl!("Open SVG"), rows).values(Bind::bound(fields))
+    })
+    // One dialog for each file asked about at once; OK is judged before the dialog closes ([`check`]).
+    .instance(path)
+    .held_ok();
+    let id = app.framework.dialogs.open(dialog);
+    if changed && let Some(dialog) = app.framework.dialogs.get_mut_by_id::<HostedParamDialog>(id) {
+        dialog.set_notes(vec![Label::from(changed_message())]);
     }
-    f.insert("width".into(), json!(w.round().max(1.0)));
-    f.insert("height".into(), json!(h.round().max(1.0)));
-    app.ui.open_dialog(DialogKind::Command, f);
 }
 
-fn natural(f: &Map<String, Value>) -> Option<(f32, f32)> {
-    let get = |i: usize| f.get(NATURAL).and_then(|v| v.get(i)).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as f32);
-    get(0).zip(get(1))
+fn natural(f: &DialogFields) -> Option<(f32, f32)> {
+    let get = |key: &str| f.number(key).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as f32);
+    get(NATURAL_WIDTH).zip(get(NATURAL_HEIGHT))
 }
 
 /// The other side of the drawing for one side of `side` px: kept in proportion, a whole pixel and
@@ -203,14 +242,25 @@ fn derived(side: f32, n_other: f32, n_this: f32) -> f32 {
     (side * n_other / n_this).round().max(1.0)
 }
 
+/// `edited`'s side was changed: its value is a whole pixel and `other` follows in proportion.
+fn keep_proportions(f: &mut DialogFields, edited: &str, other: &str) {
+    let Some((nw, nh)) = natural(f) else { return };
+    let Some(side) = f.number(edited).filter(|v| v.is_finite()) else { return };
+    let max = photocraft_io::svg::MAX_SIDE as f32;
+    let side = (side as f32).round().clamp(1.0, max);
+    let (n_edited, n_other) = if edited == WIDTH { (nw, nh) } else { (nh, nw) };
+    f.set(edited, FieldValue::Number(f64::from(side)));
+    f.set(other, FieldValue::Number(f64::from(derived(side, n_other, n_edited).min(max))));
+}
+
 /// The scale the dialog's Width and Height ask for. They must be sizes of at least 1 px that some
 /// scale opens the drawing at (each side rounded to a whole pixel, as the import does), so the
 /// dialog's own defaults and the other side it fills in are always accepted. The scale is the one
 /// of Width or Height when it gives both sizes, else one in the middle of the scales that do.
-fn scale(f: &Map<String, Value>) -> Result<f32, String> {
+fn scale(f: &DialogFields) -> Result<f32, String> {
     let (nw, nh) = natural(f).ok_or("the drawing's size is unknown")?;
-    let side = |k: &str| f.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 1.0).map(|v| v.round() as f32);
-    let (w, h) = side("width").zip(side("height")).ok_or_else(|| tl!("Width and Height must be at least 1 px").to_string())?;
+    let side = |k: &str| f.number(k).filter(|v| v.is_finite() && *v >= 1.0).map(|v| v.round() as f32);
+    let (w, h) = side(WIDTH).zip(side(HEIGHT)).ok_or_else(|| tl!("Width and Height must be at least 1 px").to_string())?;
     // The canvas side the import makes of a drawing side `n` at scale `k`.
     let opens = |k: f32| k.is_finite() && k > 0.0 && (nw * k).round().max(1.0) == w && (nh * k).round().max(1.0) == h;
     // The scales whose rounding gives each side; a side of 1 px is also the floor of smaller ones.
@@ -222,116 +272,119 @@ fn scale(f: &Map<String, Value>) -> Result<f32, String> {
         .ok_or_else(|| tl!("Width and Height must keep the drawing's proportions").to_string())
 }
 
-pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
-    let Some((nw, nh)) = natural(f) else { return };
-    let max = photocraft_io::svg::MAX_SIDE as f32;
-    let mut w = f.get("width").and_then(Value::as_f64).unwrap_or(f64::from(nw)) as f32;
-    let mut h = f.get("height").and_then(Value::as_f64).unwrap_or(f64::from(nh)) as f32;
-    let name = f.get("path").and_then(Value::as_str).map(crate::file_open::display_name).unwrap_or_default();
-    if let Some(error) = f.get("__error").and_then(Value::as_str) {
-        ui.colored_label(ui.visuals().error_fg_color, error);
-        ui.add_space(4.0);
-    }
-    ui.label(name);
-    ui.add_space(6.0);
-    egui::Grid::new("svg-open-dialog").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-        ui.label(tl!("Width"));
-        // Proportions are kept: Width and Height move together.
-        if crate::widgets::value_field(ui, &mut w, 1.0..=max, "px", 110.0).changed() {
-            h = derived(w, nh, nw);
-        }
-        ui.end_row();
-        ui.label(tl!("Height"));
-        if crate::widgets::value_field(ui, &mut h, 1.0..=max, "px", 110.0).changed() {
-            w = derived(h, nw, nh);
-        }
-        ui.end_row();
-    });
-    f.insert("width".into(), json!(w.round()));
-    f.insert("height".into(), json!(h.round()));
+/// The file's version when the dialog measured it, or `None` when the file is another version now (or gone).
+fn unchanged(f: &DialogFields) -> Option<SourceFingerprint> {
+    let measured = f.text(SOURCE);
+    version(f.text(PATH)?).ok().filter(|now| measured == Some(stamp(now).as_str()))
 }
 
-pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value, String> {
-    let path = f.get("path").and_then(Value::as_str).ok_or("no file to open")?.to_string();
-    let slot: Option<DropSlot> = f.get(SLOT).and_then(|v| DropSlot::deserialize(v).ok());
-    let k = match scale(f) {
-        Ok(k) => k,
-        Err(e) => {
-            // `dialogs::confirm` has already closed it: open it again with the typed values.
-            let mut again = f.clone();
-            again.insert("__error".into(), json!(e));
-            app.ui.open_dialog(DialogKind::Command, again);
-            return Err(e);
-        }
-    };
-    // Opened meanwhile: show it.
-    if app.show_if_open(&path) {
-        return Ok(json!({"warnings": []}));
-    }
-    let measured = f.get(SOURCE).and_then(Value::as_str);
-    let Some(source) = version(&path).ok().filter(|now| measured == Some(stamp(now).as_str())) else {
+fn slot_of(f: &DialogFields) -> Option<DropSlot> {
+    f.text(SLOT).and_then(|text| serde_json::from_str(text).ok())
+}
+
+/// The held OK's check: Width and Height keep the drawing's proportions, and the file is the version
+/// whose size they show. A file changed meanwhile is read again and asks again.
+pub(crate) fn check(app: &mut PhotocraftApp, result: &ParamResult) -> Result<(), Label> {
+    scale(&result.fields).map_err(Label::from)?;
+    if unchanged(&result.fields).is_none() {
         // Changed or gone since its size was read: the sizes on show aren't this file's.
-        measure(app, &path, slot, true)?;
-        return Err(changed_message());
+        reask(app, &result.fields);
+        return Err(Label::from(changed_message()));
+    }
+    Ok(())
+}
+
+/// Asks again for the file of a dialog whose sizes aren't its file's any more: the usual open reports why a gone file
+/// can't be read.
+fn reask(app: &mut PhotocraftApp, f: &DialogFields) {
+    let Some(path) = f.text(PATH) else { return };
+    if let Err(e) = measure(app, path, slot_of(f), true) {
+        app.open_failed(&crate::file_open::display_name(path), &e);
+    }
+}
+
+/// OK: opens the drawing at the size chosen.
+pub(crate) fn run(app: &mut PhotocraftApp, _ctx: &egui::Context, result: ParamResult) {
+    let f = &result.fields;
+    let Some(path) = f.text(PATH).map(str::to_owned) else { return };
+    let outcome = open_chosen(app, &path, f);
+    if let Err(e) = outcome {
+        app.open_failed(&crate::file_open::display_name(&path), &e);
+    }
+}
+
+fn open_chosen(app: &mut PhotocraftApp, path: &str, f: &DialogFields) -> Result<(), String> {
+    let k = scale(f)?;
+    // Opened meanwhile: show it.
+    if app.show_if_open(path) {
+        return Ok(());
+    }
+    let Some(source) = unchanged(f) else {
+        reask(app, f);
+        return Ok(());
     };
     // The open itself refuses any other version, should the file change from here on.
     app.session.svg_open_source = Some(source);
-    let r = app.open_svg_scaled(&path, k, slot);
+    let r = app.open_svg_scaled(path, k, slot_of(f));
     app.session.svg_open_source = None;
-    r.map(|warnings| json!({"warnings": warnings}))
+    r.map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A dialog's values for a drawing of `n` px asked to open at `w` × `h`.
+    fn fields(n: (f64, f64), w: FieldValue, h: FieldValue) -> DialogFields {
+        DialogFields::from_pairs([(NATURAL_WIDTH, FieldValue::Number(n.0)), (NATURAL_HEIGHT, FieldValue::Number(n.1)), (WIDTH, w), (HEIGHT, h)])
+    }
+
+    fn sized(n: (f64, f64), w: f64, h: f64) -> DialogFields {
+        fields(n, FieldValue::Number(w), FieldValue::Number(h))
+    }
+
     #[test]
     fn width_and_height_set_the_scale_and_svg_files_ask() {
-        let mut f = Map::new();
-        f.insert(NATURAL.into(), json!([20.0, 10.0]));
-        f.insert("width".into(), json!(80.0));
-        f.insert("height".into(), json!(40.0));
-        assert_eq!(scale(&f), Ok(4.0));
+        assert_eq!(scale(&sized((20.0, 10.0), 80.0, 40.0)), Ok(4.0));
         // A missing, hostile or too small side is an error, not a silent 1×.
-        for bad in [json!(null), json!("x"), json!(0), json!(-5), json!(f64::NAN)] {
-            f.insert("width".into(), bad.clone());
-            assert!(scale(&f).is_err(), "{bad}");
+        for bad in [FieldValue::Text("x".into()), FieldValue::Number(0.0), FieldValue::Number(-5.0), FieldValue::Number(f64::NAN)] {
+            assert!(scale(&fields((20.0, 10.0), bad.clone(), FieldValue::Number(40.0))).is_err(), "{bad:?}");
         }
+        let mut missing = sized((20.0, 10.0), 80.0, 40.0);
+        missing.remove(WIDTH);
+        assert!(scale(&missing).is_err());
         // Width and Height that don't keep the proportions are refused; whole-pixel rounding isn't.
-        f.insert("width".into(), json!(80.0));
-        f.insert("height".into(), json!(10.0));
-        assert!(scale(&f).is_err());
-        let mut odd = Map::new();
-        odd.insert(NATURAL.into(), json!([3.0, 7.0]));
-        odd.insert("width".into(), json!(10.0));
-        odd.insert("height".into(), json!(23.0));
-        assert!(scale(&odd).is_ok(), "23 is 23.33 rounded");
+        assert!(scale(&sized((20.0, 10.0), 80.0, 10.0)).is_err());
+        assert!(scale(&sized((3.0, 7.0), 10.0, 23.0)).is_ok(), "23 is 23.33 rounded");
         // A thin drawing: the dialog lifts the side that rounds to 0 to 1 px, and opens at that.
-        let mut thin = Map::new();
-        thin.insert(NATURAL.into(), json!([1000.0, 10.0]));
-        thin.insert("width".into(), json!(10.0));
-        thin.insert("height".into(), json!(derived(10.0, 10.0, 1000.0)));
-        assert_eq!(thin["height"], json!(1.0));
-        assert_eq!(scale(&thin), Ok(0.01));
+        let height = f64::from(derived(10.0, 10.0, 1000.0));
+        assert_eq!(height, 1.0);
+        assert_eq!(scale(&sized((1000.0, 10.0), 10.0, height)), Ok(0.01));
         // The side the dialog derived is the one that is kept: Height 10 of a 3 × 7 drawing fills
         // in Width 4, and the drawing opens at 4 × 10, not 4 × 9.
-        let mut by_height = Map::new();
-        by_height.insert(NATURAL.into(), json!([3.0, 7.0]));
-        by_height.insert("width".into(), json!(derived(10.0, 3.0, 7.0)));
-        by_height.insert("height".into(), json!(10.0));
-        let k = scale(&by_height).unwrap();
+        let k = scale(&sized((3.0, 7.0), f64::from(derived(10.0, 3.0, 7.0)), 10.0)).unwrap();
         assert_eq!(((3.0 * k).round(), (7.0 * k).round()), (4.0, 10.0));
         // The defaults of a drawing with fractional sides open it as it is: 640.49 × 640.51 shows
         // 640 × 641, which scale 1 gives and neither side's own scale does.
-        let mut frac = Map::new();
-        frac.insert(NATURAL.into(), json!([640.49, 640.51]));
-        frac.insert("width".into(), json!(640.0));
-        frac.insert("height".into(), json!(641.0));
-        let k = scale(&frac).unwrap();
+        let k = scale(&sized((640.49, 640.51), 640.0, 641.0)).unwrap();
         assert_eq!(((640.49 * k).round(), (640.51 * k).round()), (640.0, 641.0));
-        assert!(scale(&Map::new()).is_err());
+        assert!(scale(&DialogFields::new()).is_err());
         assert_eq!(asks("/a/Icon.SVG"), cfg!(not(target_arch = "wasm32")));
         assert!(!asks("/a/icon.png"));
+    }
+
+    /// An edit of one side moves the other with it, in whole pixels and in proportion.
+    #[test]
+    fn an_edited_side_carries_the_other_one_in_proportion() {
+        let mut f = sized((3.0, 7.0), 10.4, 7.0);
+        keep_proportions(&mut f, WIDTH, HEIGHT);
+        assert_eq!((f.number(WIDTH), f.number(HEIGHT)), (Some(10.0), Some(23.0)));
+        keep_proportions(&mut f, HEIGHT, WIDTH);
+        assert_eq!((f.number(WIDTH), f.number(HEIGHT)), (Some(10.0), Some(23.0)));
+        // Nothing to follow without the drawing's size.
+        let mut bare = DialogFields::from_pairs([(WIDTH, FieldValue::Number(5.5))]);
+        keep_proportions(&mut bare, WIDTH, HEIGHT);
+        assert_eq!((bare.number(WIDTH), bare.number(HEIGHT)), (Some(5.5), None));
     }
 
     /// Cancelling the "Reading …" job opens nothing; only a failed read falls back to the usual
@@ -352,7 +405,11 @@ mod tests {
         app.svg_measures.push(Measure { job: JobId(1), path: path.clone(), slot: None, changed: false });
         assert!(on_measure_event(&mut app, &event(1, JobOutcome::Cancelled)));
         assert!(app.svg_measures.is_empty());
-        assert!(app.session.documents().is_empty() && app.ui.dialogs.is_empty() && app.ui.status.is_empty(), "a cancel opens nothing: {}", app.ui.status);
+        assert!(
+            app.session.documents().is_empty() && app.framework.dialogs.open_dialogs().is_empty() && app.ui.status.is_empty(),
+            "a cancel opens nothing: {}",
+            app.ui.status
+        );
         app.svg_measures.push(Measure { job: JobId(2), path, slot: None, changed: false });
         assert!(on_measure_event(&mut app, &event(2, JobOutcome::Failed("x".into()))));
         // The test app has no importer, so the usual open reports that: it was tried.
