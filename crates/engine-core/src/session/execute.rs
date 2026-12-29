@@ -38,6 +38,9 @@ impl Session {
         if id == "layer.new.layer" {
             crate::new_layer::precheck_mode(self, params)?;
         }
+        if id == crate::pattern_fill_cmds::CREATE {
+            crate::pattern_cmds::precheck_fill_props(self, params)?;
+        }
         if id == "layer.frame.setContent" {
             crate::frame_cmds::precheck_set_content(self, params)?;
         }
@@ -527,6 +530,9 @@ impl Session {
             return self.active().map(|_| ()).ok_or_else(|| "no document open".into());
         }
         if let Some(why) = crate::gallery_cmds::mode_refusal(self, spec.id, params) {
+            return Err(why);
+        }
+        if let Some(why) = commands::filter_several_layers_refusal(self, spec.id, params) {
             return Err(why);
         }
         // A named layer is converted whatever else is selected; the menu (no params) is greyed

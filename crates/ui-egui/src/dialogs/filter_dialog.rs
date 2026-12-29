@@ -136,6 +136,7 @@ fn filter_slider_scale(command: &str, p: &mut Param) {
         ("filter.blur.gaussianBlur", "radius") => GAUSSIAN_BLUR_RADIUS,
         ("filter.noise.dustAndScratches", "radius") => SliderScale::Table(DUST_RADIUS_TRACK),
         ("filter.noise.dustAndScratches", "threshold") => SliderScale::Table(DUST_THRESHOLD_TRACK),
+        ("filter.distort.wave", "generators" | "wavelengthMin" | "wavelengthMax" | "amplitudeMin" | "amplitudeMax") => SliderScale::Linear,
         ("filter.noise.median", "radius") => SliderScale::Table(MEDIAN_RADIUS_TRACK),
         ("filter.other.highPass" | "filter.sharpen.unsharpMask", "radius") => SliderScale::Table(RADIUS_TRACK),
         ("filter.sharpen.unsharpMask", "amount") => SliderScale::Table(UNSHARP_AMOUNT_TRACK),
@@ -291,6 +292,7 @@ const FULL_RESOLUTION_PREVIEW: &[&str] = &[
     // Color Settings changes no pixels: a reduced proxy would only blur the canvas (#14230).
     "edit.colorSettings",
     "filter.distort.ripple",
+    "filter.distort.zigZag",
     "filter.distort.wave",
     "filter.stylize.diffuse",
     "filter.stylize.oilPaint",
@@ -580,11 +582,16 @@ fn document_derived(command: &str, key: &str) -> bool {
         || command == "view.proofSetup"
 }
 
+const PATTERN_FILL_CREATE: &str = photocraft_engine::pattern_fill_cmds::CREATE;
+
+/// The layer properties `layer.newFillLayer.pattern` takes besides the pattern's placement.
+const PATTERN_LAYER_PROPERTIES: [&str; 5] = ["name", "labelColor", "mode", "opacity", "clipped"];
+
 /// The values of a recorded step that `command`'s form has no row for but its answer must keep:
 /// New Artboard from Layers hides Background and Color, and a step recorded with another
 /// background still makes that artboard. A Convert to Frame step can name the layer it converts. Equalize's editor asks
 /// only for its scope, so the layer and the mask or channel target a step names stay with it (#30381). An imported Flame
-/// step hides the recorded descriptor it is saved back from.
+/// step hides the recorded descriptor it is saved back from. A Pattern Fill step keeps the layer properties it recorded.
 pub(crate) fn hidden_values(command: &str, recorded: &Value) -> Map<String, Value> {
     if command == crate::equalize_ui::COMMAND {
         return ["layer", "target"]
@@ -596,6 +603,7 @@ pub(crate) fn hidden_values(command: &str, recorded: &Value) -> Map<String, Valu
         "layer.new.artboardFromLayers" => &["background", "color"],
         "layer.frame.convert" => &["layer"],
         "filter.render.flame" => &[photocraft_engine::atn_cmds::FLAME_SOURCE],
+        PATTERN_FILL_CREATE => &PATTERN_LAYER_PROPERTIES,
         _ => &[],
     };
     hidden.iter().filter_map(|key| recorded.get(*key).map(|value| ((*key).to_owned(), value.clone()))).collect()
@@ -781,6 +789,11 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
                 return false;
             }
             if command == "layer.new.artboardFromLayers" && matches!(p.key.as_str(), "background" | "color") {
+                return false;
+            }
+            // The new layer's properties come from the menu's own New Layer form. This editor has no row that holds
+            // a name, a label colour or a blend mode, and would send a number for each.
+            if command == PATTERN_FILL_CREATE && PATTERN_LAYER_PROPERTIES.contains(&p.key.as_str()) {
                 return false;
             }
             // The library shape of a recorded action or a smart filter. The form would send zeros for it (#31907).
@@ -1512,6 +1525,7 @@ fn range_rows(command: &str) -> &'static [(&'static str, [f64; 2], Option<Asks>)
     match command {
         "filter.blur.boxBlur" => &[("radius", [1.0, 2000.0], Some(Asks::Integer))],
         "filter.blur.motionBlur" => &[("angle", [-180.0, 180.0], Some(Asks::Integer)), ("distance", [1.0, 2000.0], Some(Asks::Integer))],
+        "filter.blur.shapeBlur" => &[("radius", [5.0, 1000.0], Some(Asks::Integer))],
         "filter.distort.pinch" => &[("amount", [-100.0, 100.0], Some(Asks::Value))],
         "filter.distort.ripple" => &[("amount", [-999.0, 999.0], Some(Asks::Value))],
         "filter.distort.spherize" => &[("amount", [-100.0, 100.0], Some(Asks::Value))],
@@ -2412,7 +2426,8 @@ fn radial_blur_amount_row(command: &str, p: Param) -> Param {
 }
 
 /// An Amount remembered or recorded (smart filter, action step) with a fraction, from before the slider moved in whole
-/// numbers, runs as Radial Blur's field shows it: halves show as the even number (#30142).
+/// numbers, runs as Radial Blur's field shows it (#30142). A half remembered or from an action step reaches the field
+/// already rounded up; a smart filter's arrives as it is, and the field shows it as the even number.
 fn apply_whole_radial_blur_amount(command: &str, fields: &DialogFields, params: &mut Map<String, Value>) {
     if command == rows::RADIAL_BLUR
         && let Some(amount) = fields.number("amount")
@@ -3001,6 +3016,25 @@ fn without_unchanged_frame_size(app: &PhotocraftApp, command: &str, mut params: 
     params
 }
 
+/// `params` of the filter `command` for its dialog's preview and OK. Once more layers are selected than the one the
+/// dialog was opened on (`opened`, see [`crate::dialogs::params::opened_layer`]), the engine refuses a filter that names
+/// no layer (#30202): it then names that one. Otherwise no layer is named, so a recorded step stays portable.
+pub(crate) fn on_opened_layer(
+    app: &PhotocraftApp,
+    opened: Option<(photocraft_doc::DocId, photocraft_doc::LayerId)>,
+    command: &str,
+    mut params: Value,
+) -> Value {
+    if let Some((doc, layer)) = opened
+        && app.session.active().is_some_and(|st| st.doc.id == doc && st.doc.layer(layer).is_some())
+        && photocraft_engine::cmd::filter_must_name_layer(&app.session, command, &app.with_mask_target(command, params.clone()))
+        && let Some(object) = params.as_object_mut()
+    {
+        object.insert("layer".into(), json!(layer.0));
+    }
+    params
+}
+
 /// Runs the confirmed dialog of `command`: the command with the dialog's parameters, then settles
 /// the filter preview and the playing action, and remembers the values on success.
 pub(crate) fn run_command(app: &mut PhotocraftApp, ctx: &egui::Context, command: &str, mut result: ParamResult) -> Result<Value, String> {
@@ -3028,6 +3062,7 @@ pub(crate) fn run_command(app: &mut PhotocraftApp, ctx: &egui::Context, command:
     let params = with_exr_parts_source(app, command, params);
     let params = crate::actions::playback_params(app, command, &result.fields, params);
     let params = crate::dialogs::convert_profile_smart_alert::with_recorded(app, command, params);
+    let params = on_opened_layer(app, crate::dialogs::params::opened_layer(app, command), command, params);
     if let Err(error) = crate::actions::authorize_panel_preview(app, dialog, command, &params) {
         app.filter_preview = None;
         abandon(app, token);
@@ -3417,7 +3452,7 @@ fn restore_convert_flatten_memory(app: &mut PhotocraftApp, before: Option<Value>
 /// in their result's `errors`; the status bar and a notice say which files failed and why, so a run
 /// that fails on every file isn't silent (#10682). Each file is named by its whole path: files of
 /// the same name in different subfolders are told apart.
-fn report_file_errors(app: &mut PhotocraftApp, command: &str, r: &Value) {
+pub(crate) fn report_file_errors(app: &mut PhotocraftApp, command: &str, r: &Value) {
     let Some(errors) = r.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) else { return };
     let lines: Vec<String> = errors
         .iter()
@@ -3458,6 +3493,7 @@ pub(crate) fn ask_displace_map(app: &mut PhotocraftApp, command: String, result:
     let doc = app.active_doc_id()?;
     let token = crate::actions::token_of(app, result.id);
     let captured = crate::dialogs::params::captured(app, &command);
+    let opened = crate::dialogs::params::opened_layer(app, &command);
     let request = PickRequest::open("displacementMap").title(tl!("Choose a displacement map"));
     app.ask_file(request, move |app, picked| {
         let path = match picked {
@@ -3472,6 +3508,7 @@ pub(crate) fn ask_displace_map(app: &mut PhotocraftApp, command: String, result:
             object.insert("mapPath".into(), json!(path));
         }
         app.refocus(doc)?;
+        let params = on_opened_layer(app, opened, &command, params);
         let ctx = app.ctx().clone();
         finish(app, &ctx, &command, params, &captured, &result, token)
     })
@@ -3676,7 +3713,7 @@ fn is_smart_edit(command: &str) -> bool {
     matches!(command, "layer.smartFilter.setParams" | "layer.smartFilter.blendingOptions")
 }
 
-/// Each stage constrains the proxy factor; an unscalable filter keeps full-resolution preview. `exact_cells` is
+/// Each rendered stage constrains the proxy factor. An unscalable filter keeps full-resolution preview. `exact_cells` is
 /// false where a full-size preview freezes the page (the web build): see [`planned_factor`].
 pub(crate) fn smart_preview_factor(doc: &Document, command: &str, params: &Value, k: u32, exact_cells: bool) -> u32 {
     if !is_smart_edit(command) {
@@ -3684,11 +3721,21 @@ pub(crate) fn smart_preview_factor(doc: &Document, command: &str, params: &Value
     }
     let Some(layer) = params.get("layer").and_then(Value::as_u64).and_then(|id| doc.layer(photocraft_doc::LayerId(id))) else { return 1 };
     let photocraft_doc::LayerContent::Smart(sm) = &layer.content else { return 1 };
+    if !sm.filters_enabled {
+        return k;
+    }
+    // Blending Options hides the filters above the edited one in the preview document (#26617).
+    let index = params.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+    let mut stages = sm.smart_filters.as_slice();
+    if command == "layer.smartFilter.blendingOptions"
+        && let Some(i) = index
+    {
+        stages = stages.get(..=i).unwrap_or(stages);
+    }
     // The edited filter runs with the parameters the edit leaves it (merged into the stored ones, or replacing
     // them), not with its stored ones: its old settings no longer constrain the factor.
-    let edited = (command == "layer.smartFilter.setParams")
-        .then(|| params.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()))
-        .flatten()
+    let edited = index
+        .filter(|_| command == "layer.smartFilter.setParams")
         .and_then(|index| sm.smart_filters.get(index).map(|f| (index, f)))
         .zip(params.get("params"))
         .map(|((index, f), new)| {
@@ -3707,7 +3754,7 @@ pub(crate) fn smart_preview_factor(doc: &Document, command: &str, params: &Value
     // returns the factor it was given (#27718). Each pass only lowers it, so this ends at 1 at the latest.
     let mut factor = k;
     loop {
-        let next = sm.smart_filters.iter().enumerate().fold(factor, |k, (i, f)| match &edited {
+        let next = stages.iter().enumerate().filter(|(_, f)| f.visible).fold(factor, |k, (i, f)| match &edited {
             Some((index, merged)) if *index == i => planned_factor(&f.command, merged, k, exact_cells),
             _ => planned_factor(&f.command, &f.params, k, exact_cells),
         });

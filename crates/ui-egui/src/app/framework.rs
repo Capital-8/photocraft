@@ -111,6 +111,7 @@ pub(crate) fn install(
     // Ahead of the runtime, to read each pass's input before it appends injected steps.
     ctx.add_plugin(crate::canvas::tools::PersonPress);
     ctx.add_plugin(crate::type_tool::WindowKeypadEnter);
+    ctx.add_plugin(crate::shortcut_dispatch::NoteKeyPress);
     ctx.add_plugin(crate::shortcuts::WakeMainWindow);
     ctx.add_plugin(crate::panels::preset_browser::TabAfterClick);
     match embed::install(ctx, spec, fonts) {
@@ -142,6 +143,8 @@ pub struct Framework {
     pub dialogs: DialogHost,
     /// The per-open state each open parameter dialog's family needs when its answer comes back, by dialog key.
     pub captured: std::collections::BTreeMap<String, serde_json::Value>,
+    /// The document and layer an open parameter dialog was opened on with that layer alone selected, by dialog key.
+    pub opened_layer: std::collections::BTreeMap<String, (photocraft_doc::DocId, photocraft_doc::LayerId)>,
     /// The runtime's keymap overrides. The runtime rebuilds its keymap when the `Arc` changes, so
     /// it is replaced only when the bindings it carries change.
     overrides: Arc<Overrides>,
@@ -445,6 +448,8 @@ struct CatalogLayout {
     shared: Option<SharedCycleOverrides>,
     toolbar: photocraft_engine::prefs::ToolbarCustomization,
     legacy_undo: bool,
+    /// Whether another command holds the Lock Layers dialog's key, which decides that row's default.
+    lock_layers_key_taken: bool,
 }
 
 impl CatalogLayout {
@@ -462,6 +467,7 @@ impl CatalogLayout {
                 .then(|| SharedCycleOverrides { primary: prefs.shortcuts.clone(), alternate: prefs.alternate_shortcuts.clone() }),
             toolbar: prefs.toolbar.clone(),
             legacy_undo: prefs.legacy_undo_keys,
+            lock_layers_key_taken: crate::shortcut_dispatch::lock_layers_key_taken(app),
         }
     }
 }
@@ -485,6 +491,7 @@ impl Framework {
             lang,
             dialogs: DialogHost::new(),
             captured: Default::default(),
+            opened_layer: Default::default(),
             overrides: Arc::new(Overrides::new()),
             overrides_key: None,
             overrides_generation: 0,

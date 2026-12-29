@@ -341,6 +341,10 @@ fn pause_for_dialog(app: &mut PhotocraftApp, action: &Action, step: usize, id: &
     // A dialog on a document target may switch to a layer-owned one, so remember the receiver of
     // every implicit step for run_step_dialog's confirmation check.
     let receiver = params.get("layer").is_none_or(Value::is_null).then_some(active_layer);
+    if receiver.is_none() {
+        // The step names its own layer (`explicit_layer`): the one active now must not stand in for it.
+        app.framework.opened_layer.remove(id);
+    }
     if let Some(paused) = app.paused_playbacks.paused.get_mut(&token) {
         paused.dialog = Some(dialog);
         paused.filter_receiver = receiver;
@@ -775,6 +779,13 @@ impl ActionRunner for ShellRunner<'_> {
                 }
                 let journal_start = app.session.journal.len();
                 let r = app.session.execute(id, p.clone());
+                // These engine steps bypass app.run's notice boundary. Report only here:
+                // dialog-confirmed steps already pass through the normal app command route.
+                if id == crate::dialogs::image_processor_ui::COMMAND
+                    && let Ok(reply) = &r
+                {
+                    crate::dialogs::image_processor_ui::first_raw::report_notices(app, reply);
+                }
                 if r.is_ok() {
                     app.after_clipboard_purge(id);
                 }
@@ -1435,6 +1446,16 @@ fn run_paused_command(app: &mut PhotocraftApp, token: u64, command: &str, params
     app.session.authorize = gate;
     let result = app.run(command, params);
     app.session.authorize = saved;
+    // The playback does not own the first-RAW preview's continuation: the processor would run later,
+    // outside the action, after the steps recorded to follow it. Close the preview and fail the step,
+    // as for an engine-executed step, so the caller abandons the paused action instead of resuming it.
+    if command == crate::dialogs::image_processor_ui::COMMAND
+        && let Ok(reply) = &result
+        && let Some(error) = actions_cmds::nested_failure(command, reply)
+    {
+        crate::dialogs::image_processor_ui::first_raw::cancel(app);
+        return Err(error);
+    }
     result
 }
 

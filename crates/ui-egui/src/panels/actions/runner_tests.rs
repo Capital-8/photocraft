@@ -2301,6 +2301,26 @@ fn an_implicit_filter_keeps_its_receiver_when_only_other_selected_layers_change(
     assert_eq!(after.layer(b).unwrap().surface().unwrap().content_bounds(), before.layer(b).unwrap().surface().unwrap().content_bounds());
 }
 
+#[test]
+/// A step that names its layer keeps it when others are selected before OK, not the layer active at the pause.
+fn an_explicit_filter_keeps_its_named_layer_when_other_selected_layers_change() {
+    let mut app = gated_blur_fixture(true, false);
+    let a = app.session.active().unwrap().active_layer.unwrap();
+    let b = photocraft_doc::LayerId(app.run("layer.new.layer", json!({"name": "Other"})).unwrap()["layer"].as_u64().unwrap());
+    let mut step = app.session.actions().list.actions()[0].steps[0].clone();
+    step.params["layer"] = json!(a.0);
+    app.session.actions_mut().list.replace_step(0, 0, step).unwrap();
+    let dialog = pause_gated_blur(&mut app, None);
+    app.session.execute("layer.select", json!({"layer": a.0, "mode": "add"})).unwrap();
+    app.session.execute("layer.select", json!({"layer": b.0, "mode": "add"})).unwrap();
+    assert_eq!(app.session.active().unwrap().selected_layers().len(), 2);
+    let before = app.session.active().unwrap().doc.clone();
+    answer_ok(&mut app, dialog).unwrap();
+    let after = &app.session.active().unwrap().doc;
+    assert!(after.layer(a).unwrap() != before.layer(a).unwrap());
+    assert!(after.layer(b).unwrap() == before.layer(b).unwrap());
+}
+
 fn deny_displace_file(id: &str, params: &Value) -> photocraft_engine::Result<()> {
     if id == "filter.distort.displace" && params.get("mapPath").is_some() {
         Err(photocraft_engine::EngineError::Other("chosen displacement map denied".into()))
@@ -2894,4 +2914,33 @@ fn a_paused_action_keeps_its_own_missing_shape_report() {
     // The helper returns a warning in the status bar as an error.
     let shown = answer_ok(&mut app, preset).unwrap_err();
     assert!(shown.contains("Gone"), "{shown}");
+}
+
+/// A step dialog of Image Processor that asks for the first RAW's settings must not continue the paused
+/// action: the processor would run later, outside it. The step fails, the preview closes, nothing runs.
+#[test]
+fn paused_step_dialog_refuses_the_pending_first_raw_request_and_does_not_resume() {
+    use photocraft_raw::testgen::{DngSpec, mosaic, scene};
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first.dng");
+    let (w, h) = (24, 16);
+    std::fs::write(&first, DngSpec::cfa(w, h, mosaic(&scene(w, h), w, [0, 1, 1, 2], 0, 65535)).build()).unwrap();
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"name":"keep this","width":12,"height":8})).unwrap();
+    app.run("prefs.set", json!({"values":{"rawDefaults.openInCameraRaw":false,"rawDefaults.writeXmpSidecars":false}})).unwrap();
+    let out = root.path().join("out");
+    let request = json!({"input":[first],"output":out,"format":"png","openFirstImage":true});
+    add_action(
+        &mut app,
+        new_action("Dialog RAW", vec![("file.scripts.imageProcessor".into(), request.clone()), ("layer.new.layer".into(), json!({"name":"After RAW"}))]),
+    );
+    let token = app.paused_playbacks.pause(runner::PlayRef::from("Dialog RAW"), 1, None);
+    let error = run_paused(&mut app, token, "file.scripts.imageProcessor", request).unwrap_err();
+    assert!(error.contains("explicit RAW settings"), "{error}");
+    assert!(app.raw.is_none(), "the preview is closed");
+    assert!(!crate::dialogs::image_processor_ui::first_raw::has_pending(&app));
+    assert_eq!(app.session.documents().len(), 1);
+    assert!(!out.exists());
+    assert!(app.paused_playbacks.paused.contains_key(&token), "the caller decides; nothing resumed the action");
+    assert!(!app.session.active().unwrap().doc.layers.iter().any(|layer| layer.name == "After RAW"));
 }
