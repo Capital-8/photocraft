@@ -14,8 +14,8 @@
 //! Existing alpha channels stay alpha channels. Converting back reinterprets the channel data when
 //! the count matches the target (3 → RGB / Lab, 4 → CMYK, 1 → Grayscale), the inverse of the
 //! above. For a Cyan, Magenta, Yellow triplet converted to Grayscale (see `convert_from`),
-//! Cyan becomes the picture and the two other inks remain channels. Otherwise the printed look
-//! is converted.
+//! Cyan becomes the picture and the two other inks remain channels. Otherwise, or when the
+//! command is asked to flatten first, the printed look is converted.
 
 use photocraft_color::{Color, ColorMode, PixelFormat};
 use photocraft_doc::{AlphaChannel, Document, Layer, LayerContent};
@@ -227,14 +227,16 @@ fn remap_view(s: &mut Session, before: &ChannelView, map: &[Option<usize>]) {
 }
 
 /// Image › Mode › RGB / CMYK / Lab / Grayscale from a Multichannel document (called by
-/// `color_cmds::convert_mode`). Profiles are not involved: Multichannel has none.
+/// `color_cmds::convert_mode`). Profiles are not involved: Multichannel has none. `flatten` is the
+/// command that was asked to flatten first: the new Background then holds the rendered look of
+/// the layers over the inks, even where the inks alone would be reused as the new channels.
 ///
-/// Grayscale takes the first plate as the picture and keeps the other two as channels when the
+/// Grayscale, when no flatten is asked, takes the first plate as the picture and keeps the other two as channels when the
 /// document is 8-bit without a Quick Mask, its only channels are the inks Cyan, Magenta and
 /// Yellow, and the target is every ink or the composite. The document records no earlier mode, so
 /// the ink names and count stand for the RGB triplet: a CMYK-derived triplet with Black deleted
 /// also takes this conversion.
-pub(crate) fn convert_from(s: &mut Session, mode: ColorMode, _p: &Value) -> Result<Value> {
+pub(crate) fn convert_from(s: &mut Session, mode: ColorMode, flatten: Option<&str>) -> Result<Value> {
     if !matches!(mode, ColorMode::Rgb | ColorMode::Cmyk | ColorMode::Lab | ColorMode::Grayscale) {
         return Err(EngineError::Other(format!("a Multichannel document can't be converted to {mode:?}")));
     }
@@ -243,6 +245,7 @@ pub(crate) fn convert_from(s: &mut Session, mode: ColorMode, _p: &Value) -> Resu
         return Err(EngineError::NoDocument);
     };
     let first_as_gray = mode == ColorMode::Grayscale
+        && flatten.is_none()
         && s.active().is_some_and(|st| {
             st.doc.depth == photocraft_color::SampleType::U8
                 && st.doc.quick_mask.is_none()
@@ -255,9 +258,15 @@ pub(crate) fn convert_from(s: &mut Session, mode: ColorMode, _p: &Value) -> Resu
     } else {
         spots.iter().enumerate().map(|(i, &spot)| (!spot).then(|| spots.iter().take(i).filter(|&&sp| !sp).count())).collect()
     };
+    let first_plate = first_as_gray.then(|| s.active().map(|st| st.doc.channels[0].id.clone())).flatten();
     let view_before = first_as_gray.then(|| crate::channel_cmds::view_before_step(s)).flatten();
     let how = s.edit(crate::color_cmds::mode_step_label(mode), |doc, active| {
         crate::channel_cmds::admit_mode(doc, mode)?;
+        if let Some(command) = flatten {
+            crate::file_cmds::check_flattenable(doc, command)?;
+            // As before any flatten: a placed layer with no stored pixels is rendered, not left out.
+            crate::color_cmds::prepare_profile_smart_layers(doc, false)?;
+        }
         let (mut inks, mut others): (Vec<AlphaChannel>, Vec<AlphaChannel>) = std::mem::take(&mut doc.channels).into_iter().partition(|c| c.spot.is_some());
         if first_as_gray {
             others = inks.split_off(1);
@@ -268,7 +277,8 @@ pub(crate) fn convert_from(s: &mut Session, mode: ColorMode, _p: &Value) -> Resu
         // The appearance branch also holds the stored surface (up to 4 B per sample) while `shown`
         // and the interleaved output are alive; the reinterpret branch drops each plane first.
         let out_cc = mode.color_channels() as u64;
-        let reinterpret = matches!((mode, inks.len()), (ColorMode::Rgb | ColorMode::Lab, 3) | (ColorMode::Cmyk, 4) | (ColorMode::Grayscale, 1));
+        let reinterpret =
+            flatten.is_none() && matches!((mode, inks.len()), (ColorMode::Rgb | ColorMode::Lab, 3) | (ColorMode::Cmyk, 4) | (ColorMode::Grayscale, 1));
         let samples = out_cc.saturating_add(1).saturating_mul(4);
         let stored = if reinterpret { 0 } else { samples };
         crate::allocation::check_dense(canvas, samples.saturating_add(20).saturating_add(stored), "converting from Multichannel")?;
@@ -312,10 +322,10 @@ pub(crate) fn convert_from(s: &mut Session, mode: ColorMode, _p: &Value) -> Resu
         Ok(if reinterpret { "channels" } else { "appearance" })
     })?;
     remap_view(s, &view, &map);
-    if first_as_gray {
+    if let Some(first_plate) = first_plate {
         // The first plate leaves the channels as Delete Channel does: redo makes that change to the
         // view the user has then, so an eye set after the undo stays on a plate that survives.
-        crate::channel_cmds::keep_view_for_undo_and_redo(s, view_before, crate::channel_cmds::RedoView::DeleteAlpha(0));
+        crate::channel_cmds::keep_view_for_undo_and_redo(s, view_before, crate::channel_cmds::RedoView::DeleteAlpha(first_plate));
     }
     Ok(json!({ "mode": format!("{mode:?}").to_lowercase(), "from": "multichannel", "converted": how }))
 }
