@@ -43,9 +43,9 @@ pub use path_ops::{
 };
 pub(crate) use path_ops::{
     active_shape_path, active_type_path, current_path_params, delete_key_deletes_anchors, delete_key_edits_path, deselect_loaded_path, edit_path,
-    free_transform_path, free_transform_point_anchors, free_transform_point_bounds, free_transform_points, outline_bounds, path_selection_moving_layer,
-    path_selection_pick, path_selection_skips_locked, saved_path_components_selected, select_picked_layer, selected_work_path, targeted_vector_mask,
-    task_bar_free_transform_path, with_current_path, work_path_shown,
+    free_transform_path, free_transform_point_anchors, free_transform_point_bounds, free_transform_points, outline_bounds, panel_path,
+    path_selection_moving_layer, path_selection_pick, path_selection_skips_locked, saved_path_components_selected, select_picked_layer, selected_work_path,
+    targeted_vector_mask, task_bar_free_transform_path, tool_free_transform_path, transforms_document_path, with_current_path, work_path_shown,
 };
 #[cfg(test)]
 pub(crate) use paths_panel::apply as apply_paths_event;
@@ -67,7 +67,7 @@ pub(crate) use host::{VectorTools, replace_draft, replace_draft_as_moved};
 pub(crate) use path_ops::delete_key_deletes_work_path;
 #[cfg(test)]
 pub(crate) use pen::freeform_finish_owned;
-pub(crate) use pen::{draft_adds_layer, save_draft};
+pub(crate) use pen::{draft_adds_layer, draft_unsaved, save_draft};
 pub(crate) use pen_resume::keeping_draft;
 
 /// Copy only the selected arrow's live parameters into new-arrow defaults.
@@ -197,7 +197,13 @@ impl PenPath {
 mod tests;
 
 #[cfg(test)]
+mod paths_duplicate_tests;
+
+#[cfg(test)]
 mod paths_saved_layer_stroke_dialog_tests;
+
+#[cfg(test)]
+mod paths_new_path_tests;
 
 #[cfg(test)]
 mod paths_stroke_subpath_tests;
@@ -347,7 +353,7 @@ mod freeform_indexed_shape_tests;
 
 #[cfg(test)]
 use pen_resume::pen_finish_on_redo;
-pub(crate) use pen_resume::{FinishedPen, pen_history_enabled, pen_history_step};
+pub(crate) use pen_resume::{FinishedPen, InterruptedPen, pen_history_enabled, pen_history_step, resume_interrupted};
 
 /// Where a Pen draft goes, captured at its first anchor.
 #[derive(Clone, Debug)]
@@ -518,8 +524,13 @@ pub(crate) fn cancel_stale_pen(app: &mut PhotocraftApp) -> bool {
             let used = app.session.use_order();
             app.session.set_active(index);
             app.ui.pen = draft;
+            let interrupted = app.ui.pen.as_ref().filter(|p| p.curvature).map(pen_resume::draft_before_finish);
+            let before = pen_resume::current_doc(app);
             // This source matches the immutable owner; normal commit validation still applies.
             let result = pen::try_pen_commit(app, false);
+            if let Some(draft) = interrupted.filter(|_| result.is_ok()) {
+                pen_resume::remember_interrupted(app, draft, &before);
+            }
             if let Some(active) = active {
                 app.session.set_active(active);
             }

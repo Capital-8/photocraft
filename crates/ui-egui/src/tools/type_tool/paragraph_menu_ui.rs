@@ -2,9 +2,9 @@
 //! and Close Tab Group after these rows (the registry entry's `closing_rows_only`).
 //!
 //! Default, East Asian and Middle Eastern Features are the commands of Type › Language Options, with its check: one
-//! choice for the whole app, not one per layer. The other rows have no command yet: they are greyed, with the fixed
-//! checks of a new text layer in the reference application. A row becomes live by leaving [`GREYED`] and getting its
-//! state and, in the registry entry, its run. Justification... is live: it opens the Justification dialog.
+//! choice for the whole app, not one per layer. Justification... and Hyphenation... open their dialogs. The other rows
+//! have no command yet: they are greyed, with the fixed checks of a new text layer in the reference application. A row
+//! becomes live by leaving [`GREYED`] and getting its state and, in the registry entry, its run.
 
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::{CommandRef, CommandSet as _, CommandState};
@@ -43,11 +43,10 @@ use ParagraphMenuCommand as P;
 const FEATURES: [&str; 3] = ["type.languageOptions.defaultFeatures", "type.languageOptions.eastAsianFeatures", "type.languageOptions.middleEasternFeatures"];
 
 /// The rows without a command yet, with their check; the plain actions have none.
-const GREYED: [(P, Option<bool>); 9] = [
+const GREYED: [(P, Option<bool>); 8] = [
     (P::RomanHangingPunctuation, Some(false)),
     (P::TopToTopLeading, Some(false)),
     (P::BottomToBottomLeading, Some(true)),
-    (P::Hyphenation, None),
     (P::LatinAndEastAsianLayout, Some(false)),
     (P::WorldReadyLayout, Some(true)),
     (P::SingleLineComposer, Some(true)),
@@ -98,13 +97,14 @@ pub(crate) fn source_states(app: &PhotocraftApp, name: &'static str) -> std::syn
             let state = CommandState::new().enabled(false);
             (CommandRef::from(c), if let Some(on) = on { state.checked(on) } else { state })
         });
-        live.chain([justification]).chain(greyed).collect()
+        let hyphenation = (CommandRef::from(P::Hyphenation), CommandState::new());
+        live.chain([justification, hyphenation]).chain(greyed).collect()
     })
 }
 
 /// Runs a fired command of the Paragraph menu; false for another set's command.
-pub(crate) fn run_fired(app: &mut PhotocraftApp, _ctx: &egui::Context, command: &CommandRef) -> bool {
-    let Some(P::Justification) = P::from_ref(command) else { return false };
+pub(crate) fn run_fired(app: &mut PhotocraftApp, ctx: &egui::Context, command: &CommandRef) -> bool {
+    let Some(P::Justification) = P::from_ref(command) else { return super::hyphenation_dialog::run_fired(app, ctx, command) };
     if let Err(e) = justification_dialog::open(app) {
         app.ui.status = e;
         app.ui.status_error = true;
