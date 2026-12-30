@@ -1466,6 +1466,43 @@ fn save_as_openraster_of_what_it_cannot_hold_is_refused() {
     assert!(written.borrow().is_empty());
 }
 
+/// A PSD keeps one frame of a video layer, so File › Save on the document's own PSD doesn't
+/// overwrite it: a notice says what the file can't keep and Save As opens on a .pcraft file. A
+/// save to a PSD or PSB path, given with the command or by an automation save, writes a copy: the document
+/// keeps its file and its unsaved state. An automation save without a path is refused.
+#[test]
+fn a_psd_save_never_counts_as_saving_the_frames_of_video_layers() {
+    let (mut app, files, written) = app();
+    app.run("layer.new.layer", json!({})).unwrap();
+    app.session.active_mut().unwrap().path = Some("/pics/clip.psd".into());
+    let ctx = egui::Context::default();
+    menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
+    assert_eq!(*written.borrow(), ["/pics/clip.psd"], "without a video layer the PSD holds the document");
+    app.run("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
+    let notices = app.ui.notices.len();
+    menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
+    assert_eq!(written.borrow().len(), 1, "the PSD is not overwritten");
+    assert_eq!(asked_save(&files), "/pics/clip.pcraft", "Save As offers the format that keeps the frames");
+    assert_eq!(app.ui.notices.len(), notices + 1);
+    assert!(app.ui.notices.last().unwrap().lines.len() > 1, "the notice names what the PSD can't keep: {:?}", app.ui.notices.last().unwrap().lines);
+    cancel(&files);
+    app.poll_file_dialog();
+    assert!(app.save_automation(None).is_err(), "an automation save without a path is refused");
+    assert_eq!(written.borrow().len(), 1);
+
+    let automation = written.clone();
+    app.services.automation_write = Some(Box::new(move |path: &str, _: &[u8]| {
+        automation.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    menus::invoke(&mut app, &ctx, "file.save", json!({"path": "/pics/copy.psd"})).unwrap();
+    app.save_automation(Some("/pics/automation.psb".into())).unwrap();
+    assert_eq!(*written.borrow(), ["/pics/clip.psd", "/pics/copy.psd", "/pics/automation.psb"]);
+    let st = app.session.active().unwrap();
+    assert_eq!(st.path.as_deref(), Some("/pics/clip.psd"), "the document keeps its file");
+    assert!(st.is_dirty(), "the frames are still unsaved");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn render_video_menu_asks_for_directory_and_writes_frames_only_after_confirmation() {
@@ -1818,6 +1855,32 @@ fn a_scripted_quality_survives_the_changed_on_disk_prompt() {
     assert_eq!(app.session.journal.last(), Some(&("file.save".to_string(), json!({"quality": 5}))));
 }
 
+/// #28449: so does an answer about a PSD's merged image, which Replace writes instead of the file's own choice.
+#[test]
+fn a_scripted_merged_image_answer_survives_the_changed_on_disk_prompt() {
+    let path = "/pics/a.psd";
+    for own in [true, false] {
+        let (mut app, _files, written) = app();
+        let ctx = app.ctx().clone();
+        let asked: Rc<RefCell<Vec<bool>>> = Rc::default();
+        let seen = asked.clone();
+        app.services.export = Some(Box::new(move |_: &photocraft_doc::Document, _: &str, s: &crate::ExportSettings| {
+            seen.borrow_mut().push(s.psd_maximize_compatibility);
+            Ok((b"out".to_vec(), Vec::new()))
+        }));
+        let disk = on_disk(&mut app);
+        changed_by_another_app(&disk, path);
+        app.opened_from(path);
+        app.run("layer.new.layer", json!({})).unwrap();
+        app.session.active_mut().unwrap().note_merged_image(path, own);
+        changed_by_another_app(&disk, path);
+        menus::invoke(&mut app, &ctx, "file.save", json!({"maximizeCompatibility": !own})).unwrap();
+        let id = disk_prompt(&app).expect("Save asks first");
+        crate::dialogs::confirm(&mut app, &ctx, id).unwrap();
+        assert_eq!((written.borrow().as_slice(), asked.borrow().as_slice()), (&[path.to_string()][..], &[!own][..]));
+    }
+}
+
 /// File › Save a Copy suggests "<name> copy", and with Preferences › File Handling › Do not
 /// append "copy" to filename when saving a copy, the document's own name, as in Photoshop
 /// (#8080). The preference goes through `prefs.set` like the Preferences dialog's checkbox.
@@ -1837,7 +1900,7 @@ fn save_a_copy_appends_copy_unless_the_preference_says_not_to() {
 fn parameterized_import_without_a_path_keeps_the_scripted_csv_picker() {
     let (mut app, files, _) = app();
     let ctx = egui::Context::default();
-    let layer = app.session.active().unwrap().doc.layers[0].id.0;
+    let layer = app.run("type.create", json!({"x": 0, "y": 3, "text": "Old", "size": 3})).unwrap()["layer"].clone();
     app.run("image.variables.define", json!({"defs": [{"name": "headline", "layer": layer, "type": "textReplacement"}]})).unwrap();
     assert_eq!(crate::menus::invoke(&mut app, &ctx, "file.import.variableDataSets", json!({"delimiter": ","})).unwrap(), json!({"fileDialog": "open"}));
     let asked = last_request(&files);
@@ -1867,7 +1930,7 @@ fn import_variable_data_sets_menu_alerts_on_a_bad_file() {
     for &(bytes, want) in cases {
         let (mut app, files, _) = app();
         let ctx = egui::Context::default();
-        let layer = app.session.active().unwrap().doc.layers[0].id.0;
+        let layer = app.run("type.create", json!({"x": 0, "y": 3, "text": "Old", "size": 3})).unwrap()["layer"].clone();
         app.run(
             "image.variables.define",
             json!({"defs": [

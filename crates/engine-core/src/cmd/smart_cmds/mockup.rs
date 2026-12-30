@@ -46,14 +46,25 @@ pub(crate) fn retarget_inputs(doc: &mut super::Document, from: LayerId, to: Laye
     for id in ids {
         let Some(layer) = doc.layer_mut(id) else { continue };
         let LayerContent::Smart(sm) = &mut layer.content else { continue };
-        for filter in sm.smart_filters.iter_mut().filter(|filter| filter.params["__mockupSurface"] == true) {
-            for key in ["__mockupBaseLayer", "__mockupDepthLayer"] {
-                if filter.params[key].as_u64() == Some(from.0) {
-                    filter.params[key] = json!(to.0);
-                }
+        retarget_filter_inputs(&mut sm.smart_filters, from, to);
+    }
+}
+
+/// Points the live mockup inputs of `filters` that name layer `from` at layer `to`: filters held outside the
+/// document (a smart filter drop's captured filters, #12991) follow a replaced layer as [`retarget_inputs`] does.
+pub(crate) fn retarget_filter_inputs(filters: &mut [SmartFilter], from: LayerId, to: LayerId) {
+    for filter in filters.iter_mut().filter(|filter| filter.params["__mockupSurface"] == true) {
+        for key in ["__mockupBaseLayer", "__mockupDepthLayer"] {
+            if filter.params[key].as_u64() == Some(from.0) {
+                filter.params[key] = json!(to.0);
             }
         }
     }
+}
+
+/// Whether `filter` is a mockup filter with layer `id` as its base or depth input.
+pub(crate) fn reads_layer(filter: &SmartFilter, id: LayerId) -> bool {
+    filter.params["__mockupSurface"] == true && ["__mockupBaseLayer", "__mockupDepthLayer"].iter().any(|key| filter.params[*key].as_u64() == Some(id.0))
 }
 
 pub(super) fn enabled(s: &Session) -> std::result::Result<(), String> {
@@ -99,7 +110,8 @@ pub(super) fn convert(s: &mut Session, legacy_request: bool) -> Result<Value> {
         doc.insert_above(Some(art), layer);
         let filter = SmartFilter { command: DISPLACE.into(), params, blend: BlendMode::Normal, opacity: 1.0, visible: true };
         super::filters::add_smart_filter(doc, id, filter, None)?;
-        doc.remove(art).ok_or(EngineError::NoLayer(art))?;
+        let artwork = doc.remove(art).ok_or(EngineError::NoLayer(art))?;
+        super::placing::drop_converted_layer_variables(doc, &artwork);
         super::placing::retarget_layer_refs(doc, art, id, 1.0);
         crate::layer_multi_cmds::validate_mockup_dependencies(doc, id)?;
         *active = Some(id);

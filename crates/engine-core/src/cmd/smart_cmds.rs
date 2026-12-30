@@ -709,11 +709,13 @@ pub use filters::filter_mask_paintable;
 #[cfg(test)]
 pub(crate) use filters::refresh_after_filter_mask_edit;
 use filters::smart_mut;
-pub(crate) use filters::{add_smart_filter, add_smart_filter_in, filter_mask_surface, refresh_after_filter_mask_edit_in};
+pub use filters::takes_smart_filters;
+pub(crate) use filters::{add_smart_filter, add_smart_filter_in, admit_transfer, filter_mask_surface, refresh_after_filter_mask_edit_in};
 use filters::{blending_options, delete_filter, edit_filters, move_filter, set_filter_params, set_filter_visible, smart, transfer_filters};
 pub use placing::detach_psd;
 pub(crate) use placing::{
-    affine_homography, empty_layer_to_smart, pixel_transform_and_box, placement_box, redraw_moved, set_placement, shift_smart, transform_placement,
+    affine_homography, drop_converted_layer_variables, empty_layer_to_smart, pixel_transform_and_box, placement_box, redraw_moved, set_placement, shift_smart,
+    transform_placement,
 };
 use placing::{convert, reset_transform, shift_layer, via_copy};
 pub use placing::{layer_has_smart_content, layer_to_smart, layers_to_smart, pixel_placement, placed_box, placed_box_with_placement, placement};
@@ -727,9 +729,9 @@ pub use rendering::{
     apply_smart_filters, object_bounds, purge_stack_cache, refresh, refresh_layer, render, render_below_filter, stack_cache_bytes, stack_image,
     with_source_context,
 };
+pub(crate) use rendering::{drawn_frame, render_with_warnings, source_box};
 use rendering::{refresh_link_or_fail, refresh_or_fail};
 pub(crate) use rendering::{refresh_modified, require_refresh};
-pub(crate) use rendering::{render_with_warnings, source_box};
 pub(crate) use source::authorize_source;
 use source::authorized_source_bytes;
 #[cfg(test)]
@@ -1019,7 +1021,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "layer.smartFilter.transfer",
             "Move or Copy Smart Filters",
             &[],
-            r##"{"from":id,"to":id,"filter":u32? (default: all, with the filter mask),"copy":bool=false}"##,
+            r##"{"from":id,"to":id,"filter":u32? (default: all, with the filter mask),"copy":bool=false} → {from,to,converted} — a pixel, type, shape or fill layer `to` is converted to a smart object first, in the same undo step; `to` in the result is that smart object. A type layer with a textReplacement variable is refused"##,
             has_doc,
             transfer_filters
         ),
@@ -1036,11 +1038,15 @@ mod convert_opacity_tests;
 #[cfg(test)]
 mod convert_to_linked_copies_tests;
 #[cfg(test)]
+mod default_filter_mask_tests;
+#[cfg(test)]
 mod document_wide_enabled_tests;
 #[cfg(test)]
 mod edit_history_name_tests;
 #[cfg(test)]
 mod export_contents_enabled_tests;
+#[cfg(test)]
+mod filter_drop_convert_tests;
 #[cfg(test)]
 mod filter_edit_lock_all_tests;
 #[cfg(test)]
