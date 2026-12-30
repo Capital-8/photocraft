@@ -37,12 +37,20 @@ fn the_paragraph_styles_panel_has_four_bottom_buttons_greyed_without_a_document(
     let greyed = |h: &_| BUTTONS.map(|name| panel(h).get_by_role_and_label(Role::Button, name).accesskit_node().is_disabled());
     assert_eq!(greyed(&h), [false; 4], "with a document and a style selected");
 
+    let selection = h.state().ui.type_panels.style_selection[1].clone();
+    assert!(selection.lead.is_some(), "a style was selected before closing the document");
     // Without a document the Home screen would hide the panel.
     h.state_mut().session.prefs.edit(|prefs| prefs.general.auto_show_home_screen = false);
     h.state_mut().run("file.close", json!({"save": false})).unwrap();
     h.run_steps(8);
     assert!(h.state().session.active().is_none());
-    assert!(h.state().ui.type_panels.style_selection[1].lead.is_some(), "the panel still holds the closed document's selection");
+    assert!(h.state().ui.type_panels.style_selection[1].lead.is_none(), "closing the document clears the selection");
+    assert_eq!(greyed(&h), [true; 4]);
+
+    // Exercise the no-document guard even with a selection, which could otherwise enable Delete.
+    h.state_mut().ui.type_panels.style_selection[1] = selection;
+    h.run_steps(8);
+    assert!(h.state().ui.type_panels.style_selection[1].lead.is_some());
     assert_eq!(greyed(&h), [true; 4]);
 }
 
@@ -68,7 +76,8 @@ fn both_menus_still_open_style_options_and_duplicate_a_paragraph_style() {
     for row in [false, true] {
         let mut h = centred();
         pick(&mut h, row, "Style Options…");
-        assert_eq!(h.state().ui.type_panels.options, Some((true, styles(&h)[0].id)), "row menu: {row}");
+        let name = panel(&h).get_by_role_and_label(Role::TextInput, "Style name").accesskit_node().value();
+        assert_eq!(name.as_deref(), Some("Loud"), "row menu: {row}");
         let mut h = centred();
         pick(&mut h, row, "Duplicate Style");
         let [loud, copy] = styles(&h) else { panic!("one more style, row menu: {row}") };

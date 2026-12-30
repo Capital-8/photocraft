@@ -404,12 +404,31 @@ fn export_data_sets_as_files() {
 fn visibility_export_session(names: &[&str]) -> Session {
     let mut s = crate::session();
     s.execute("file.new", json!({"width": 8, "height": 8, "background": "white", "name": "card"})).unwrap();
-    let layer = doc(&s).layers[0].id;
-    s.execute("image.variables.define", json!({"defs": [{"name": "show", "layer": layer.0, "type": "visibility"}]})).unwrap();
+    let layer = s.execute("layer.new.layerFromBackground", json!({})).unwrap()["layer"].clone();
+    s.execute("image.variables.define", json!({"defs": [{"name": "show", "layer": layer, "type": "visibility"}]})).unwrap();
     let sets: Vec<_> =
         names.iter().enumerate().map(|(i, name)| json!({"name": name, "values": [{"variable": "show", "kind": "visibility", "value": i == 0}]})).collect();
     s.execute("image.variables.dataSets", json!({"dataSets": sets})).unwrap();
     s
+}
+
+#[test]
+fn export_data_sets_refuses_a_partial_match_before_writing() {
+    let mut s = visibility_export_session(&["A", "B"]);
+    let root = tmp("missing-set");
+    let dir = format!("{root}/out");
+    let err = s.execute("file.export.dataSetsAsFiles", json!({"dir": dir, "dataSets": ["A", "absent"]})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { .. }) && err.to_string().contains("absent"), "{err}");
+    assert!(!std::path::Path::new(&dir).exists());
+}
+
+#[test]
+fn export_data_sets_matches_a_truncated_name_in_document_order() {
+    let stored = "é".repeat(255);
+    let s = visibility_export_session(&[&stored, "B"]);
+    let p = json!({"dataSets": ["B", format!("{stored}x")], "naming": "{index}"});
+    let plan = DataSetExport::plan(&s, &p).unwrap();
+    assert_eq!(plan.sets, doc(&s).variables.data_sets);
 }
 
 #[test]

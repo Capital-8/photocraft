@@ -177,9 +177,17 @@ fn background_from_layer(s: &mut Session, p: &Value) -> Result<Value> {
         *crate::pixels_mut(&mut out)? = pixels;
         doc.remove(id).ok_or(EngineError::NoLayer(id))?;
         doc.layers.insert(0, out);
-        // Comps, variables and slices that named the converted layer follow it to the Background's id
-        // (a no-op when the layer keeps its own id), in this edit so undo restores them with it.
+        // The Background takes no variable: as in the reference application, the converted layer's variables go,
+        // with their data set values (#26715). By the layer's id before the edit, as the Background may keep it.
+        crate::variables_cmds::drop_variables_of(doc, &std::collections::HashSet::from([id]));
+        // Comps and slices that named the converted layer follow it to the Background's id (a no-op when the
+        // layer keeps its own id). Both in this edit, so undo restores them with it.
         crate::extra_cmds::retarget_layer_refs(doc, id, new_id);
+        // A reused id can be older or newer than the layer that takes it, and can have named another layer (#32202).
+        if new_id != id {
+            let first_id = doc.first_ids.get(&id).copied().unwrap_or(id);
+            doc.first_ids.insert(new_id, first_id);
+        }
         if let Some(clipped) = clipped {
             let layer = doc.remove(clipped).ok_or(EngineError::NoLayer(clipped))?;
             doc.layers.insert(1, layer);

@@ -52,7 +52,7 @@ fn serve_exports_measurement_log_csv_without_writing_a_file() {
     let replies: Vec<Value> = std::str::from_utf8(&out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(replies.len(), 6);
     assert!(replies.iter().all(|reply| reply["ok"] == true), "{replies:?}");
-    assert_eq!(replies[4]["result"], json!({"rows": 1, "csv": "Area\n256.0\n"}));
+    assert_eq!(replies[4]["result"], json!({"rows": 1, "csv": "Area,Length,Angle\n256.0,,\n"}));
     assert_eq!(replies[5]["result"], json!({"rows": 0, "csv": "\n"}));
     let row = replies[3]["result"]["rows"][0]["id"].as_u64().unwrap();
     let filtered = json!({"method": "engine.execute", "params": {"command": "measurementLog.export", "params": {"rows": [row]}}});
@@ -720,8 +720,8 @@ fn doc_export_data_sets_refuse_collisions_and_import_reads_the_root() {
     std::fs::create_dir_all(&root).unwrap();
     let mut h = Headless::with_workspace(crate::AuthorizedWorkspace::new(Some(&root), Some(&root)).unwrap());
     h.handle("doc.new", json!({"width": 8, "height": 8, "background": "white", "name": "card"})).unwrap();
-    let inspected = h.handle("doc.inspect", json!({})).unwrap();
-    let layer = inspected["layers"][0]["id"].as_u64().expect("the layer id");
+    // The Background layer takes no variable (#26715).
+    let layer = h.handle("engine.execute", json!({"command": "layer.new.layerFromBackground", "params": {}})).unwrap()["layer"].clone();
     h.handle("engine.execute", json!({"command": "image.variables.define", "params": {"defs": [{"name": "show", "layer": layer, "type": "visibility"}]}}))
         .unwrap();
     h.handle(
@@ -767,7 +767,8 @@ fn indexed_place_replace_and_data_set_methods_keep_the_active_document() {
     let mut h = Headless::with_workspace(crate::AuthorizedWorkspace::new(Some(&root), Some(&root)).unwrap());
     h.handle("doc.new", json!({"width": 8, "height": 8, "background": "white", "name": "first"})).unwrap();
     h.handle("doc.new", json!({"width": 8, "height": 8, "background": "white", "name": "second"})).unwrap();
-    let layer = h.handle("doc.inspect", json!({})).unwrap()["layers"][0]["id"].as_u64().expect("the layer id");
+    // The Background layer takes no variable (#26715).
+    let layer = h.handle("engine.execute", json!({"command": "layer.new.layerFromBackground", "params": {}})).unwrap()["layer"].clone();
     h.handle("engine.execute", json!({"command": "image.variables.define", "params": {"defs": [{"name": "show", "layer": layer, "type": "visibility"}]}}))
         .unwrap();
     h.handle("doc.select", json!({"index": 0})).unwrap();
