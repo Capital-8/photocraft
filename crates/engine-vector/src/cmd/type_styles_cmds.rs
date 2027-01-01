@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use crate::commands::CommandSpec;
 use crate::type_cmds::{
     KERN_MAX, KERN_MIN, LEADING_MAX_PT, LEADING_MIN_PT, SCALE_MAX_PERCENT, apply_char_props, apply_para_props, check_kerning, check_list, check_list_marker,
-    check_size_tracking, check_spacing, refresh_at, type_size_in_range,
+    check_size_tracking, check_spacing, refresh_at, type_size_in_range, warn_kinsoku_mojikumi,
 };
 use crate::type_restyle::{Op, Target, apply_styles, reached_paragraphs};
 use crate::{EngineError, Result, Session};
@@ -100,6 +100,7 @@ fn perturbed_char() -> CharStyle {
         size_pt: -1.0,
         color: photocraft_doc::Color::rgba(0.123, 0.456, 0.789, 0.5),
         tracking: -12345.0,
+        tsume: -1.0,
         leading_pt: Some(-1.0),
         baseline_shift_pt: -1.0,
         horizontal_scale: -1.0,
@@ -135,6 +136,7 @@ fn perturbed_para() -> ParagraphStyle {
         auto_leading: -1.0,
         direction: TextDirection::Rtl,
         hyphenate: true,
+        hanging_punctuation: true,
         hyphenate_word_size: 0,
         hyphenate_after_first: 0,
         hyphenate_before_last: 0,
@@ -147,6 +149,8 @@ fn perturbed_para() -> ParagraphStyle {
             start: 7,
             ..photocraft_doc::text::ListStyle::numbered(photocraft_doc::text::Numbering::UpperRoman, "\u{1}")
         }),
+        kinsoku: photocraft_doc::text::Kinsoku::Other("\u{1}".into()),
+        mojikumi: photocraft_doc::text::Mojikumi::Other("\u{1}".into()),
         word_spacing: SpacingRange::new(-9.0, -9.0, -9.0),
         letter_spacing: SpacingRange::new(-9.0, -9.0, -9.0),
         glyph_scaling: SpacingRange::new(-9.0, -9.0, -9.0),
@@ -241,6 +245,12 @@ fn check_style_values(obj: &Map<String, Value>) -> std::result::Result<(), Strin
     if let Some(kerning) = obj.get("kerning") {
         check_kerning(&serde_json::json!({ "kerning": kerning }))?;
     }
+    // The model field and the `type.setStyle` key share this name: a style takes the model's value.
+    if let Some(v) = obj.get("tsume")
+        && !v.as_f64().is_some_and(|share| (0.0..=1.0).contains(&share))
+    {
+        return Err("tsume in a style must be a share between 0 and 1 (0.6 is 60 %)".into());
+    }
     Ok(())
 }
 
@@ -271,7 +281,7 @@ fn usable_panel_key(key: &str, value: &Value) -> bool {
 pub(crate) fn check_params(s: &Session, id: &str, p: &Value) -> Result<()> {
     if matches!(id, "type.characterStyle.new" | "type.characterStyle.set" | "type.paragraphStyle.new" | "type.paragraphStyle.set") {
         let (_, paragraph) = parse_attrs(id, p.get("attrs").unwrap_or(&Value::Null))?;
-        if id == "type.characterStyle.set" {
+        if matches!(id, "type.characterStyle.new" | "type.characterStyle.set") {
             refuse_paragraph_attrs(id, &paragraph)?;
         }
     }
@@ -399,7 +409,30 @@ fn parse_attrs(cmd: &str, v: &Value) -> Result<(StyleAttrs, StyleAttrs)> {
             check_list_marker(list).map_err(|m| bad(cmd, m))?;
         }
     }
+    check_set_names(&pa).map_err(|m| bad(cmd, m))?;
     Ok((c, pa))
+}
+
+/// Refuses a model-form `kinsoku` or `mojikumi` (`{"Other": name}`) whose name is empty, longer than a PSD reads back, or
+/// one a PSD reads as no set or a built-in set (`None`, the names of the built-in sets), so a saved style does not lose the
+/// set when the file is opened again.
+fn check_set_names(pa: &StyleAttrs) -> std::result::Result<(), String> {
+    use photocraft_doc::text::{Kinsoku, MAX_SET_NAME, Mojikumi};
+    let kinsoku = pa.get("kinsoku").and_then(|v| serde_json::from_value::<Kinsoku>(v.clone()).ok());
+    let mojikumi = pa.get("mojikumi").and_then(|v| serde_json::from_value::<Mojikumi>(v.clone()).ok());
+    for (key, name, reads_back) in [
+        (
+            "kinsoku",
+            kinsoku.and_then(|k| if let Kinsoku::Other(n) = k { Some(n) } else { None }),
+            photocraft_text::psd::kinsoku_name_reads_back as fn(&str) -> bool,
+        ),
+        ("mojikumi", mojikumi.and_then(|k| if let Mojikumi::Other(n) = k { Some(n) } else { None }), photocraft_text::psd::mojikumi_name_reads_back),
+    ] {
+        if name.is_some_and(|n| !reads_back(&n)) {
+            return Err(format!("{key} names a set of 1 to {MAX_SET_NAME} bytes that is not \"None\" or the name of a built-in set"));
+        }
+    }
+    Ok(())
 }
 
 // ---------- restyling ----------
@@ -428,13 +461,18 @@ fn commit(s: &mut Session, label: &str, new: TextStyles, target: &[Target], op: 
     s.edit(label, |doc, _| Ok(apply_styles(doc, &new, target, op)))
 }
 
-/// Edits the Character Styles list without a history state, as in the reference application
-/// (#27593). A command that carries a text edit's coalesce key (New) is part of that edit's state;
-/// any other key, such as a script's, changes nothing.
-fn edit_character_list<R>(s: &mut Session, label: &str, f: impl FnOnce(&mut Document, &mut Option<LayerId>) -> Result<R>) -> Result<R> {
+/// Edits a style list without a history state, as in the reference application (#27593, #31560). A
+/// command that carries a text edit's coalesce key (New) is part of that edit's state; any other key,
+/// such as a script's, changes nothing.
+fn edit_style_list<R>(s: &mut Session, label: &str, f: impl FnOnce(&mut Document, &mut Option<LayerId>) -> Result<R>) -> Result<R> {
     let is_text_edit = |key: &String| key.starts_with("type-");
     let record = s.coalesce_request.as_ref().is_some_and(is_text_edit);
     let text_edit = s.active().and_then(|st| st.coalesce.clone()).filter(is_text_edit);
+    if !record {
+        // A playing action that makes one state starts it from the document before this edit, as it did when the edit
+        // made a state of its own. The text edit's key was read above: the first capture of an action ends coalescing.
+        s.begin_unrecorded_action_edit();
+    }
     let out = s.edit_with(label, record, f)?;
     // An unrecorded edit ends the coalescing. A text edit in progress goes on, so what is typed
     // next still joins its one state and Cancel takes all of it back. Its Undo Typing steps are
@@ -449,10 +487,10 @@ fn edit_character_list<R>(s: &mut Session, label: &str, f: impl FnOnce(&mut Docu
     Ok(out)
 }
 
-/// Replaces the document's styles with `new`, which changes only the Character Styles list and no
-/// style that text uses.
-fn commit_character_list(s: &mut Session, label: &str, new: TextStyles) -> Result<()> {
-    edit_character_list(s, label, |doc, _| {
+/// Replaces the document's styles with `new`, which changes only a style list and nothing
+/// that text uses but a name.
+fn commit_style_list(s: &mut Session, label: &str, new: TextStyles) -> Result<()> {
+    edit_style_list(s, label, |doc, _| {
         doc.text_styles = new;
         Ok(())
     })
@@ -461,6 +499,38 @@ fn commit_character_list(s: &mut Session, label: &str, new: TextStyles) -> Resul
 /// Whether any type layer of `doc` has text in character style `id`.
 fn character_style_in_use(doc: &Document, id: u32) -> bool {
     doc.walk().into_iter().any(|(_, _, l)| matches!(&l.content, LayerContent::Text(t) if t.runs.iter().any(|r| r.style.style_sheet == Some(id))))
+}
+
+/// Whether any type layer of `doc` has a paragraph in paragraph style `id`.
+fn text_uses_paragraph_style(doc: &Document, id: u32) -> bool {
+    doc.walk().into_iter().any(|(_, _, l)| matches!(&l.content, LayerContent::Text(t) if t.paragraphs.iter().any(|r| r.style.style_sheet == Some(id))))
+}
+
+/// The reference application's History name of the state that deleting a paragraph style in use adds (#31560).
+const DELETED_PARAGRAPH_STYLE_IN_USE: &str = "Apply named Paragraph Style";
+
+/// Deletes a paragraph style with `edit` as one history state, or as part of the text edit whose key the command
+/// carries. For a style `in_use` the state before it loses the style too, so one Undo doesn't bring the style back, as
+/// in the reference application (#31560). A state with other content keeps the style, and the text that uses it. In
+/// non-linear history the states a step is made after are listed between it and the state it was made from; the
+/// delete then adds a copy of its document there, named like the state before it, so its one Undo lands on the deleted
+/// style too and those states stay. Only a delete that made its own state does any of this: one a script joined to
+/// the state before it (`coalesce`) leaves every state as it is.
+fn delete_paragraph_style(s: &mut Session, in_use: bool, edit: impl FnOnce(&mut Document, &mut Option<LayerId>) -> Result<()>) -> Result<()> {
+    let in_text_edit = s.coalesce_request.as_ref().is_some_and(|key| key.starts_with("type-"));
+    let before = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
+    s.edit(if in_use { DELETED_PARAGRAPH_STYLE_IN_USE } else { "Delete Style" }, edit)?;
+    if in_use
+        && !in_text_edit
+        && let Some(st) = s.active_mut()
+        && st.history.recorded_before().is_some_and(|recorded| std::sync::Arc::ptr_eq(&recorded, &before))
+    {
+        let after = st.doc.clone();
+        // Taking the step back (a compound command's rollback) still gives `before` back, with its style.
+        st.history.replace_state_documents(|doc| std::sync::Arc::ptr_eq(doc, &before).then(|| after.clone()));
+        st.add_stand_in_state();
+    }
+    Ok(())
 }
 
 /// Target list with byte ranges (`range` applies only to a single layer).
@@ -565,24 +635,46 @@ fn styles(s: &Session) -> Result<TextStyles> {
 }
 
 fn char_json(d: &CharacterStyleDef, styles: &TextStyles) -> Value {
-    json!({ "id": d.id, "name": d.name, "attrs": d.attrs, "resolved": styles.resolve_char(None, Some(d.id), FAMILY) })
+    json!({ "id": d.id, "name": d.name, "attrs": d.attrs, "resolved": styles.resolve_char_def(None, Some(d), FAMILY) })
 }
 
 fn para_json(d: &ParagraphStyleDef, styles: &TextStyles) -> Value {
-    json!({ "id": d.id, "name": d.name, "paragraphAttrs": d.para_attrs, "characterAttrs": d.char_attrs, "resolved": { "paragraph": styles.resolve_para(Some(d.id)), "character": styles.resolve_char(Some(d.id), None, FAMILY) } })
+    json!({ "id": d.id, "name": d.name, "paragraphAttrs": d.para_attrs, "characterAttrs": d.char_attrs, "resolved": { "paragraph": styles.resolve_para_def(Some(d)), "character": styles.resolve_char_def(Some(d), None, FAMILY) } })
+}
+
+/// Styles with an id already seen are dropped (id lookups resolve to the first, so the first wins)
+/// and named in `warnings`. `listed` is the id of the entry the list starts with (Basic Paragraph,
+/// or No Character Style), which is always id 0 (`para_style(0)` is Basic Paragraph whatever id
+/// its definition stores): a stored style with that id could never be selected either.
+fn first_by_id<'a, T>(defs: &'a [T], listed: u32, id: impl Fn(&T) -> u32, name: impl Fn(&T) -> &str, warnings: &mut Vec<String>) -> Vec<&'a T> {
+    let mut seen = HashSet::from([listed]);
+    let mut out = Vec::new();
+    for d in defs {
+        if seen.insert(id(d)) {
+            out.push(d);
+        } else {
+            warnings.push(format!("duplicate style id {} (`{}`) ignored: the first style with that id wins", id(d), name(d)));
+        }
+    }
+    out
 }
 
 fn list(s: &Session, p: &Value, paragraph: bool) -> Result<Value> {
     let st = styles(s)?;
     let cur = current(s, p);
+    let mut warnings = Vec::new();
     Ok(if paragraph {
-        let mut v = vec![para_json(&st.basic, &st)];
-        v.extend(st.paragraph.iter().map(|d| para_json(d, &st)));
-        json!({ "styles": v, "current": cur })
+        // Basic Paragraph is addressed by id 0, not by the id its definition happens to store: a
+        // stored style with that id is a different, selectable style.
+        let mut basic = para_json(&st.basic, &st);
+        basic["id"] = json!(0);
+        let mut v = vec![basic];
+        v.extend(first_by_id(&st.paragraph, 0, |d| d.id, |d| &d.name, &mut warnings).into_iter().map(|d| para_json(d, &st)));
+        json!({ "styles": v, "current": cur, "warnings": warnings })
     } else {
         let mut v = vec![json!({ "id": 0, "name": ts::NO_CHARACTER_STYLE, "attrs": {} })];
-        v.extend(st.character.iter().map(|d| char_json(d, &st)));
-        json!({ "styles": v, "current": cur })
+        v.extend(first_by_id(&st.character, 0, |d| d.id, |d| &d.name, &mut warnings).into_iter().map(|d| char_json(d, &st)));
+        json!({ "styles": v, "current": cur, "warnings": warnings })
     })
 }
 
@@ -590,6 +682,9 @@ fn new_style(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
     let cmd = if paragraph { "type.paragraphStyle.new" } else { "type.characterStyle.new" };
     let mut st = styles(s)?;
     let (mut ca, mut pa) = parse_attrs(cmd, p.get("attrs").unwrap_or(&Value::Null))?;
+    if !paragraph {
+        refuse_paragraph_attrs(cmd, &pa)?;
+    }
     // With a type layer targeted, the style starts from the text's formatting (as Photoshop).
     let from_text = p.get("fromSelection").and_then(Value::as_bool).unwrap_or(true);
     if from_text {
@@ -632,12 +727,16 @@ fn new_style(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
     } else {
         (Vec::new(), Op::default())
     };
-    if paragraph || apply {
-        commit(s, if paragraph { "New Paragraph Style" } else { "New Character Style" }, st, &target, op)?;
+    let label = if paragraph { "New Paragraph Style" } else { "New Character Style" };
+    if apply {
+        commit(s, label, st, &target, op)?;
     } else {
-        commit_character_list(s, "New Character Style", st)?;
+        commit_style_list(s, label, st)?;
     }
-    Ok(json!({ "id": id, "name": name }))
+    let mut out = json!({ "id": id, "name": name });
+    // A character style does not take them.
+    warn_kinsoku_mojikumi(p.get("attrs").filter(|_| paragraph).unwrap_or(&Value::Null), &mut out);
+    Ok(out)
 }
 
 fn lookup_id(cmd: &str, st: &TextStyles, p: &Value, paragraph: bool, allow_default: bool) -> Result<u32> {
@@ -678,11 +777,7 @@ fn duplicate(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
         st.character.insert(pos, CharacterStyleDef { id: nid, name: name.clone(), ..src });
         (nid, name)
     };
-    if paragraph {
-        commit(s, "Duplicate Style", st, &[], Op::default())?;
-    } else {
-        commit_character_list(s, "Duplicate Style", st)?;
-    }
+    commit_style_list(s, "Duplicate Style", st)?;
     Ok(json!({ "id": new_id, "name": name }))
 }
 
@@ -690,6 +785,7 @@ fn delete(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
     let cmd = if paragraph { "type.paragraphStyle.delete" } else { "type.characterStyle.delete" };
     let st = styles(s)?;
     let id = lookup_id(cmd, &st, p, paragraph, false)?;
+    let in_use = paragraph && s.active().is_some_and(|d| text_uses_paragraph_style(&d.doc, id));
     // Text keeps its look: references are dropped and the attributes become overrides.
     let mut n = 0;
     let edit = |doc: &mut Document, _: &mut Option<LayerId>| {
@@ -721,9 +817,9 @@ fn delete(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
             if hit {
                 let shown = (t.cache.clone(), t.cache_from_file);
                 refresh_at(dpi, format, t);
-                // The characters keep their attributes. Drawn again, text whose font isn't
-                // installed would change its look, with no state to undo that.
-                if !paragraph && shown.0.is_some() {
+                // The text keeps its attributes. Drawn again, text whose font isn't installed
+                // would change its look, with no state to undo that.
+                if shown.0.is_some() {
                     (t.cache, t.cache_from_file) = shown;
                 }
                 n += 1;
@@ -732,9 +828,9 @@ fn delete(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
         Ok(())
     };
     if paragraph {
-        s.edit("Delete Style", edit)?;
+        delete_paragraph_style(s, in_use, edit)?;
     } else {
-        edit_character_list(s, "Delete Style", edit)?;
+        edit_style_list(s, "Delete Style", edit)?;
     }
     Ok(json!({ "deleted": id, "layers": n }))
 }
@@ -787,6 +883,8 @@ fn new_name(cmd: &str, p: &Value, paragraph: bool) -> Result<String> {
     p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !(paragraph && n.is_empty())).map(str::to_string).ok_or_else(|| bad(cmd, "missing `name`"))
 }
 
+/// A character style stores no paragraph attribute (`kinsoku`, `align`, …): `type.characterStyle.set` refuses
+/// them, and so does `type.characterStyle.new`, rather than answer success for a value it drops.
 fn refuse_paragraph_attrs(cmd: &str, attrs: &StyleAttrs) -> Result<()> {
     if attrs.is_empty() { Ok(()) } else { Err(bad(cmd, "character styles have no paragraph attributes")) }
 }
@@ -806,11 +904,7 @@ fn rename(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
     } else if let Some(d) = st.char_style_mut(id) {
         d.name = name.clone();
     }
-    if paragraph {
-        commit(s, "Rename Style", st, &[], Op::default())?;
-    } else {
-        commit_character_list(s, "Rename Style", st)?;
-    }
+    commit_style_list(s, "Rename Style", st)?;
     Ok(json!({ "id": id, "name": name }))
 }
 
@@ -910,7 +1004,7 @@ fn set_options(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
     let layers = if in_use {
         commit(s, "Style Options", st, &[], Op::default())?
     } else {
-        commit_character_list(s, "Style Options", st)?;
+        commit_style_list(s, "Style Options", st)?;
         0
     };
     let mut v = list(s, &json!({}), paragraph)?;
@@ -924,87 +1018,157 @@ fn set_options(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
         st.history.set_current_label(if paragraph { MODIFY_PARAGRAPH_STYLE } else { MODIFY_CHARACTER_STYLE });
     }
     v["id"] = json!(id);
+    warn_kinsoku_mojikumi(p.get("attrs").unwrap_or(&Value::Null), &mut v);
     Ok(v)
 }
 
 /// `type.characterStyle.load`: adds the character styles of a PSD or PSB file to the active document.
 pub const LOAD_CHARACTER_STYLES: &str = "type.characterStyle.load";
+/// `type.paragraphStyle.load`: adds the paragraph styles of a PSD or PSB file to the active document.
+pub const LOAD_PARAGRAPH_STYLES: &str = "type.paragraphStyle.load";
 
-/// What `type.characterStyle.load` does with a style whose name the document already has.
+/// What a load does with a style whose name the document already has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Duplicates {
     Replace,
     Skip,
 }
 
-/// The character styles of the file a load names: `data` (base64, the web's picker) or `path`. Any `data`, a
-/// null too, wins over `path`: the automation policy lets a call with `data` through as one that opens no file.
-fn file_character_styles(p: &Value) -> Result<Vec<CharacterStyleDef>> {
+/// The command that loads one kind of style, and the kind's name in its messages.
+fn load_command(paragraph: bool) -> (&'static str, &'static str) {
+    if paragraph { (LOAD_PARAGRAPH_STYLES, "paragraph") } else { (LOAD_CHARACTER_STYLES, "character") }
+}
+
+/// The styles of one kind in the file a load names, the other list left empty: `data` (base64, the web's picker) or
+/// `path`. Any `data`, a null too, wins over `path`: the automation policy lets a call with `data` through as one that
+/// opens no file.
+fn file_styles(p: &Value, paragraph: bool) -> Result<TextStyles> {
     use photocraft_io::text_styles_map as map;
+    let (cmd, kind) = load_command(paragraph);
     let (name, found) = match (p.get("data"), p.get("path").and_then(Value::as_str)) {
         (Some(data), _) => {
-            let bytes = data.as_str().and_then(photocraft_paint::tile::b64_decode).ok_or_else(|| bad(LOAD_CHARACTER_STYLES, "`data` is not base64"))?;
-            ("the file", map::character_styles_of_bytes(bytes))
+            let bytes = data.as_str().and_then(photocraft_paint::tile::b64_decode).ok_or_else(|| bad(cmd, "`data` is not base64"))?;
+            ("the file", map::styles_of_bytes(bytes))
         }
         #[cfg(any(unix, windows))]
-        (None, Some(path)) => (path, map::character_styles_of_file(std::path::Path::new(path))),
+        (None, Some(path)) => (path, map::styles_of_file(std::path::Path::new(path))),
         #[cfg(not(any(unix, windows)))]
         (None, Some(path)) => return Err(EngineError::Other(format!("cannot read {path}: no file system on the web"))),
-        (None, None) => return Err(bad(LOAD_CHARACTER_STYLES, "missing `path` (.psd or .psb file) or `data`")),
+        (None, None) => return Err(bad(cmd, "missing `path` (.psd or .psb file) or `data`")),
     };
-    let styles = found.map_err(|e| EngineError::Other(format!("no character styles were loaded, {name} could not be read as a PSD or PSB file: {e}")))?;
-    if styles.is_empty() {
-        return Err(EngineError::Other(format!("no character styles were loaded, {name} has none")));
+    let mut styles = found.map_err(|e| EngineError::Other(format!("no {kind} styles were loaded, {name} could not be read as a PSD or PSB file: {e}")))?;
+    if paragraph {
+        styles.character.clear();
+        // Every document has Basic Paragraph: a file's sheet of that name is neither counted nor loaded (#31490).
+        styles.paragraph.retain(|d| d.name != ts::BASIC_PARAGRAPH);
+    } else {
+        styles.paragraph.clear();
+    }
+    if style_count(&styles) == 0 {
+        return Err(EngineError::Other(format!("no {kind} styles were loaded, {name} has none")));
     }
     Ok(styles)
 }
 
-/// How many styles of the file in `p` have a name the active document lacks, and how many a name it has. Reads the
-/// file and changes nothing: the panel asks its question with these.
-pub fn character_styles_to_load(s: &Session, p: &Value) -> Result<(usize, usize)> {
-    let own = styles(s)?;
-    let file = file_character_styles(p)?;
-    let duplicates = file.iter().filter(|d| own.character.iter().any(|o| o.name == d.name)).count();
-    Ok((file.len() - duplicates, duplicates))
+fn style_count(styles: &TextStyles) -> usize {
+    styles.character.len() + styles.paragraph.len()
 }
 
-fn load_character_styles(s: &mut Session, p: &Value) -> Result<Value> {
+/// Splits the styles of a file into those whose names `own` has and the new ones.
+fn split_known(file: TextStyles, own: &TextStyles) -> (TextStyles, TextStyles) {
+    let (known_c, new_c) = file.character.into_iter().partition(|d| own.character.iter().any(|o| o.name == d.name));
+    let (known_p, new_p) = file.paragraph.into_iter().partition(|d| own.paragraph.iter().any(|o| o.name == d.name));
+    (TextStyles { character: known_c, paragraph: known_p, ..Default::default() }, TextStyles { character: new_c, paragraph: new_p, ..Default::default() })
+}
+
+/// The styles of a file that a load brings into the active document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StylesToLoad {
+    /// Those whose names the document has.
+    known: TextStyles,
+    new: TextStyles,
+}
+
+impl StylesToLoad {
+    pub fn unique(&self) -> usize {
+        style_count(&self.new)
+    }
+
+    pub fn duplicates(&self) -> usize {
+        style_count(&self.known)
+    }
+}
+
+/// The styles a load of the file in `p` finds. Reads the file and changes nothing: the panel asks its question with
+/// these, and asks again when they are others at the answer.
+pub fn styles_to_load(s: &Session, p: &Value, paragraph: bool) -> Result<StylesToLoad> {
+    let (known, new) = split_known(file_styles(p, paragraph)?, &styles(s)?);
+    Ok(StylesToLoad { known, new })
+}
+
+/// What a load does with the file in `p` for the active document: the answer for names it has, and the file's styles
+/// split into those it has and the new ones. Refuses what the load must refuse before it changes anything: an
+/// unusable `duplicates`, a file that is unreadable or holds no style of the kind, known names without an answer, and new
+/// names without a free style id.
+fn load_plan(s: &Session, p: &Value, paragraph: bool) -> Result<(Option<Duplicates>, StylesToLoad)> {
+    let (cmd, kind) = load_command(paragraph);
     let choice = match p.get("duplicates") {
         None | Some(Value::Null) => None,
         Some(v) => Some(match v.as_str() {
             Some("replace") => Duplicates::Replace,
             Some("skip") => Duplicates::Skip,
-            _ => return Err(bad(LOAD_CHARACTER_STYLES, format!("`duplicates` must be \"replace\" or \"skip\", got {v}"))),
+            _ => return Err(bad(cmd, format!("`duplicates` must be \"replace\" or \"skip\", got {v}"))),
         }),
     };
-    let own = styles(s)?;
-    let (known, new): (Vec<_>, Vec<_>) = file_character_styles(p)?.into_iter().partition(|d| own.character.iter().any(|o| o.name == d.name));
-    if !known.is_empty() && choice.is_none() {
+    let found = styles_to_load(s, p, paragraph)?;
+    let (added, duplicates) = (found.unique(), found.duplicates());
+    if duplicates > 0 && choice.is_none() {
         return Err(EngineError::Other(format!(
-            "no character styles were loaded: {} of the file are unique and {} are duplicates of names the document has; pass `duplicates`: \"replace\" or \"skip\"",
-            new.len(),
-            known.len()
+            "no {kind} styles were loaded: {added} of the file are unique and {duplicates} are duplicates of names the document has; pass `duplicates`: \"replace\" or \"skip\""
         )));
     }
-    const LABEL: &str = "Load Character Styles";
-    let (added, duplicates, mut layers) = (new.len(), known.len(), 0);
-    let replace = duplicates > 0 && choice == Some(Duplicates::Replace);
-    // The new names never belong to a step, whatever the answer: undoing Replace keeps them, as after Skip.
     if added > 0 {
-        crate::type_extra_cmds::add_styles_outside_history(s, LABEL, &TextStyles { character: new, ..Default::default() })?;
+        crate::type_extra_cmds::check_ids_free(s, &found.new)?;
     }
+    Ok((choice, found))
+}
+
+fn load_styles(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
+    let (choice, StylesToLoad { known, new }) = load_plan(s, p, paragraph)?;
+    // `float_cmds` leaves a floating selection floating for the loads, so that the file is read once and every refusal
+    // above comes before the piece drops. The Move is a step of its own, whatever key the caller gave the load.
+    if s.active().is_some_and(|st| photocraft_engine_core::float_cmds::floating(st).is_some()) {
+        let key = s.coalesce_request.take();
+        let dropped = photocraft_engine_core::float_cmds::drop_floating(s);
+        s.coalesce_request = key;
+        dropped?;
+    }
+    let (added, duplicates, mut layers) = (style_count(&new), style_count(&known), 0);
+    let label = if paragraph { "Load Paragraph Styles" } else { "Load Character Styles" };
+    let replace = duplicates > 0 && choice == Some(Duplicates::Replace);
     if replace {
         let before = styles(s)?;
         let mut st = before.clone();
         for own in &mut st.character {
-            if let Some(def) = known.iter().find(|d| d.name == own.name) {
+            if let Some(def) = known.character.iter().find(|d| d.name == own.name) {
                 own.attrs.clone_from(&def.attrs);
+            }
+        }
+        for own in &mut st.paragraph {
+            if let Some(def) = known.paragraph.iter().find(|d| d.name == own.name) {
+                own.para_attrs.clone_from(&def.para_attrs);
+                own.char_attrs.clone_from(&def.char_attrs);
             }
         }
         // A file whose settings the document already has takes no step.
         if st != before {
-            layers = commit(s, LABEL, st, &[], Op::default())?;
+            layers = commit(s, label, st, &[], Op::default())?;
         }
+    }
+    // The new names never belong to a step, whatever the answer: undoing Replace keeps them, as after Skip. They come
+    // last: Undo can't remove them, so a Replace that fails must not leave them behind.
+    if added > 0 {
+        crate::type_extra_cmds::add_styles_outside_history(s, label, &new)?;
     }
     let (replaced, skipped) = if replace { (duplicates, 0) } else { (0, duplicates) };
     Ok(json!({ "added": added, "replaced": replaced, "skipped": skipped, "layers": layers }))
@@ -1163,7 +1327,7 @@ macro_rules! target_doc {
 }
 macro_rules! attrs_doc {
     () => {
-        r##""attrs":{model fields as in type.info ("size_pt":36,"font_family":"Inter","align":"Center",…) or Character/Paragraph panel keys as in type.setStyle ("size":36,"font":"Inter","color":"#rrggbb","align":"center",…; a "features" or "variations" object sets the style's whole list, it does not add to the features the style has)}"##
+        r##""attrs":{model fields as in type.info ("size_pt":36,"font_family":"Inter","align":"Center","tsume":0..=1,…) or Character/Paragraph panel keys as in type.setStyle ("size":36,"font":"Inter","color":"#rrggbb","align":"center",…; a "features" or "variations" object sets the style's whole list, it does not add to the features the style has)}"##
     };
 }
 
@@ -1219,7 +1383,7 @@ macro_rules! style_specs {
                 label: concat!("List ", $noun, " Styles"),
                 menu: &[],
                 shortcut: None,
-                params: concat!("{", target_doc!(), r#"} → {"styles":[{"id","name",attributes,"resolved"}],"current":{"character":id|null (mixed),"characterOverride":bool,"paragraph":id|null,"paragraphOverride":bool}}"#),
+                params: concat!("{", target_doc!(), r#"} → {"styles":[{"id","name",attributes,"resolved"}],"current":{"character":id|null (mixed),"characterOverride":bool,"paragraph":id|null,"paragraphOverride":bool},"warnings":[string] (a style whose id repeats an earlier one is left out and named)}"#),
                 enabled: has_doc,
                 journal: false,
                 run: |s, p| list(s, p, $paragraph),
@@ -1228,19 +1392,26 @@ macro_rules! style_specs {
     };
 }
 
+macro_rules! load_spec {
+    ($paragraph:expr, $id:expr, $label:literal) => {
+        CommandSpec {
+            id: $id,
+            label: $label,
+            menu: &[],
+            shortcut: None,
+            params: r#"{"path":".psd or .psb file"?,"data":base64 bytes? (instead of a path),"duplicates":"replace"|"skip"? (for names the document has; without it such a file is refused with both counts)} → {"added","replaced","skipped","layers"}"#,
+            enabled: has_doc,
+            journal: true,
+            run: |s, p| load_styles(s, p, $paragraph),
+        }
+    };
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = style_specs!(false, "type.characterStyle", "Character");
-    v.push(CommandSpec {
-        id: LOAD_CHARACTER_STYLES,
-        label: "Load Character Styles",
-        menu: &[],
-        shortcut: None,
-        params: r#"{"path":".psd or .psb file"?,"data":base64 bytes? (instead of a path),"duplicates":"replace"|"skip"? (for names the document has; without it such a file is refused with both counts)} → {"added","replaced","skipped","layers"}"#,
-        enabled: has_doc,
-        journal: true,
-        run: load_character_styles,
-    });
+    v.push(load_spec!(false, LOAD_CHARACTER_STYLES, "Load Character Styles"));
     v.extend(style_specs!(true, "type.paragraphStyle", "Paragraph"));
+    v.push(load_spec!(true, LOAD_PARAGRAPH_STYLES, "Load Paragraph Styles"));
     v
 }
 
@@ -1268,6 +1439,10 @@ mod character_styles_redefine_tests;
 #[cfg(test)]
 #[path = "../character_styles_list_history_tests.rs"]
 mod character_styles_list_history_tests;
+
+#[cfg(test)]
+#[path = "../paragraph_styles_list_history_tests.rs"]
+mod paragraph_styles_list_history_tests;
 
 #[cfg(test)]
 #[path = "../paragraph_styles_duplicate_tests.rs"]

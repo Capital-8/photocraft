@@ -1081,9 +1081,42 @@ fn detach_from_path(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- warp ----------
 
+/// Why Warp Text refuses the layers `p` targets: one of them has its position locked (#32434). The dialog's alert and
+/// the command say the same. A position lock held by an enclosing group and a warp of the text being edited aren't
+/// measured and pass. Lock All alone passes too: the run refuses it on its own.
+pub fn warp_text_refusal(s: &Session, p: &Value) -> Option<&'static str> {
+    let ids = format_targets(s, p).ok()?;
+    let doc = &s.active()?.doc;
+    if !ids.iter().any(|id| Some(*id) != s.edited_text_layer && doc.layer(*id).is_some_and(|l| l.locks.position)) {
+        return None;
+    }
+    Some(if ids.len() > 1 { WARP_TEXT_ONE_LOCKED } else { WARP_TEXT_LOCKED })
+}
+
+/// [`warp_text_refusal`] for a single layer.
+pub const WARP_TEXT_LOCKED: &str = "Warp Text can't change this layer because the layer is locked.";
+
+/// [`warp_text_refusal`] for several layers.
+pub const WARP_TEXT_ONE_LOCKED: &str = "Warp Text can't change these layers because one of the layers is locked.";
+
 fn warp_text(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "type.warpText";
     let style = p.get("style").and_then(Value::as_str).unwrap_or("arc");
+    // Warp Text can't make a Cylinder, only keep the one Edit > Transform > Warp gave the layer (#28577).
+    if photocraft_geom::warp::WarpStyle::parse(style) == Some(photocraft_geom::warp::WarpStyle::Cylinder) {
+        // Nothing is edited, so every target stays as it is, saved pixels and PSD record included.
+        let targets = crate::type_cmds::format_targets(s, p)?;
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        let warp_of = |id: &photocraft_doc::LayerId| match doc.layer(*id).map(|l| &l.content) {
+            Some(LayerContent::Text(t)) => t.warp.as_ref().filter(|w| photocraft_text::warp::is_cylinder(w)),
+            _ => None,
+        };
+        let Some(kept) = targets.iter().find_map(warp_of) else {
+            let msg = "no selected type layer has a cylinder to keep: edit.transform.warp gives type a cylinder".into();
+            return Err(EngineError::BadParams { cmd: cmd.into(), msg });
+        };
+        return Ok(json!({"warp": kept, "changed": false}));
+    }
     let psd =
         photocraft_text::warp::psd_style(style).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: format!("unknown warp style \"{style}\"") })?;
     let f = |k: &str, d: f64| p.get(k).and_then(Value::as_f64).unwrap_or(d).clamp(-100.0, 100.0) as f32;
@@ -1093,10 +1126,20 @@ fn warp_text(s: &mut Session, p: &Value) -> Result<Value> {
         horizontal_distortion: f("horizontalDistortion", 0.0),
         vertical_distortion: f("verticalDistortion", 0.0),
         horizontal: p.get("orientation").and_then(Value::as_str) != Some("vertical"),
+        ..Default::default()
     });
     let out = json!({"warp": warp});
+    let remove_faux_bold = p.get("removeFauxBold").and_then(Value::as_bool) == Some(true);
+    if let Some(message) = warp_text_refusal(s, p) {
+        return Err(EngineError::Other(message.into()));
+    }
     with_text_targets(s, p, "Warp Text", |t, _| {
         t.warp = warp.clone();
+        if remove_faux_bold {
+            for run in &mut t.runs {
+                run.style.faux_bold = false;
+            }
+        }
         Ok(())
     })?;
     Ok(out)
@@ -1743,10 +1786,13 @@ pub fn missing_fonts(doc: &Document) -> Vec<String> {
     }
     let mut engine = photocraft_text::shared().lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<String> = Vec::new();
+    // Families listed so far, so a document of many distinct missing families does not rescan
+    // the list per run while holding the shared engine.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for t in layers {
         for r in t.char_runs() {
             if let Some(name) = missing_font_name(&mut engine.fonts, &r.style)
-                && !out.contains(&name)
+                && seen.insert(name.clone())
             {
                 out.push(name);
             }
@@ -1780,9 +1826,10 @@ pub fn missing_faces(doc: &Document) -> Vec<(String, String)> {
 pub fn missing_fonts_in_layer(t: &TextLayer) -> Vec<String> {
     let mut engine = photocraft_text::shared().lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in t.char_runs() {
         if let Some(name) = missing_font_name(&mut engine.fonts, &r.style)
-            && !out.contains(&name)
+            && seen.insert(name.clone())
         {
             out.push(name);
         }
@@ -2239,7 +2286,7 @@ fn plan_load(s: &Session, p: &Value) -> Result<Planned> {
 
 /// Whether the styles of `accepted` can be added to the active document and to every stored state
 /// [`add_styles_outside_history`] changes: an error when one of them has no free style id.
-fn check_ids_free(s: &Session, accepted: &TextStyles) -> Result<()> {
+pub fn check_ids_free(s: &Session, accepted: &TextStyles) -> Result<()> {
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let stored = st.history.documents().chain(st.type_steps.documents()).chain(crate::action_history::documents(s, st.doc.id));
     for styles in std::iter::once(&st.doc.text_styles).chain(stored.map(|doc| &doc.text_styles)) {
@@ -2549,7 +2596,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "type.warpText",
             "Warp Text…",
             &["Type"],
-            r##"{"layer":id? or "layers":[id,…]? (default selected Type layers),"range":[startChar,endChar]? (an inline edit's selection; the warp applies to the whole layer),"style":"none|arc|arcLower|arcUpper|arch|bulge|shellLower|shellUpper|flag|wave|fish|rise|fisheye|inflate|squeeze|twist"="arc","orientation":"horizontal|vertical"="horizontal","bend":-100..100=50,"horizontalDistortion":-100..100=0,"verticalDistortion":-100..100=0}"##,
+            r##"{"layer":id? or "layers":[id,…]? (default selected Type layers),"range":[startChar,endChar]? (an inline edit's selection; the warp applies to the whole layer),"style":"none|arc|arcLower|arcUpper|arch|bulge|shellLower|shellUpper|flag|wave|fish|rise|fisheye|inflate|squeeze|twist"="arc","orientation":"horizontal|vertical"="horizontal","bend":-100..100=50,"horizontalDistortion":-100..100=0,"verticalDistortion":-100..100=0,"removeFauxBold":bool=false (also turns Faux Bold off for the whole text, in the same step)} — the style cylinder is taken too, and only keeps the one a layer has (edit.transform.warp makes one), so orientation, bend and the distortions are not used with it; it is refused when no target has one"##,
             has_warp_target,
             warp_text
         ),
@@ -2640,8 +2687,16 @@ mod type_work_path_selection_tests;
 mod type_convert_paragraph_box_tests;
 
 #[cfg(test)]
+#[path = "warp_text_faux_bold_tests.rs"]
+mod warp_text_faux_bold_tests;
+
+#[cfg(test)]
 #[path = "type_convert_locked_layer_tests.rs"]
 mod type_convert_locked_layer_tests;
+
+#[cfg(test)]
+#[path = "warp_text_position_lock_tests.rs"]
+mod warp_text_position_lock_tests;
 
 #[cfg(test)]
 #[path = "type_convert_selected_layers_tests.rs"]
