@@ -193,6 +193,10 @@ fn to_multichannel(s: &mut Session, _p: &Value) -> Result<Value> {
         }
         crate::channel_cmds::fix_view(st);
     }
+    // The swatches follow the target the conversion made (every ink together has a pair of its own): `Session::execute`
+    // syncs them after a command, `Session::start` and a nested step of an action do not (#32178).
+    s.sync_tools_mask_target();
+    s.sync_tools_quick_mask();
     // The eyes, target and `all_inks` above are set after the edit, so redo needs them kept too.
     let after = s.active().map(|st| Box::new(st.channel_view.clone()));
     if let Some(after) = after {
@@ -337,6 +341,9 @@ pub(crate) fn convert_from(s: &mut Session, mode: ColorMode, flatten: Option<&st
         };
         crate::channel_cmds::keep_view_for_undo_and_redo(s, view_before, redo);
     }
+    // The inks are gone: so is the pair of every ink together, and the target may have left them.
+    s.sync_tools_mask_target();
+    s.sync_tools_quick_mask();
     Ok(json!({ "mode": format!("{mode:?}").to_lowercase(), "from": "multichannel", "converted": how }))
 }
 
