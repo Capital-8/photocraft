@@ -33,11 +33,11 @@ fn replacing_the_working_profile_file_drops_the_cached_answer() {
 #[test]
 fn a_built_in_name_that_looks_like_a_path_is_no_file() {
     let name = "/display/p3";
-    assert!(Builtin::from_id(name) == Some(Builtin::DisplayP3) && spec_is_path(name));
+    assert!(Builtin::from_id(name) == Some(Builtin::DisplayP3) && !spec_is_path(name));
     let mut s = crate::session();
     s.color_mut().settings.working_rgb = name.into();
     assert_eq!(s.color().working(ColorMode::Rgb).description, Builtin::DisplayP3.profile().description);
-    assert!(!names_a_file(name) && names_a_file("/display/other.icc"));
+    assert!(!spec_is_path(name) && spec_is_path("/display/other.icc"));
 }
 
 /// A CMYK profile without the tables that lead into it can't be converted to.
