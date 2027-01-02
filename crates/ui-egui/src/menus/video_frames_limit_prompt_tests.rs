@@ -1,6 +1,6 @@
 //! #26747: File › Import › Video Frames to Layers warns before it imports footage with more than 500 frames.
-//! Continue (the default) imports the first 500 as one step, Cancel changes nothing, and shorter footage
-//! imports with no question.
+//! Continue (the default) imports the first 500 into a new document (#26742), Cancel changes nothing, and shorter
+//! footage imports with no question.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -56,10 +56,10 @@ fn imported_after(frames: usize, prepare: impl FnOnce(&mut PhotocraftApp)) -> (H
     (h, dir)
 }
 
-/// The document's layer count and history length.
-fn state(h: &H) -> (usize, usize) {
+/// The number of open documents, and the active one's layer count and history length.
+fn state(h: &H) -> (usize, usize, usize) {
     let st = h.state().session.active().unwrap();
-    (st.doc.layer_count(), st.history.past_len())
+    (h.state().session.documents().len(), st.doc.layer_count(), st.history.past_len())
 }
 
 fn asking(h: &H) -> bool {
@@ -69,15 +69,15 @@ fn asking(h: &H) -> bool {
 #[test]
 fn footage_over_the_limit_warns_and_cancel_changes_nothing() {
     let (mut h, _dir) = imported(501);
-    let (layers, steps) = state(&h);
-    assert_eq!(layers, 1, "nothing is imported before the answer");
+    let (documents, layers, steps) = state(&h);
+    assert_eq!((documents, layers), (1, 1), "nothing is imported before the answer");
     let warning = h.get_by_role_and_label(Role::Dialog, TITLE);
     warning.get_by_label_contains("Frames will be limited to 500.");
     warning.get_by_role_and_label(Role::Button, "Continue");
     warning.get_by_role_and_label(Role::Button, "Cancel").click();
     h.run_steps(4);
     assert!(!asking(&h), "Cancel closes the warning");
-    assert_eq!(state(&h), (layers, steps), "and leaves the document and its history alone");
+    assert_eq!(state(&h), (documents, layers, steps), "and opens no document and leaves the open one and its history alone");
 }
 
 /// The document, its history length and where a floating selection is.
@@ -109,12 +109,14 @@ fn asking_and_cancel_leave_a_moved_floating_selection_floating() {
 #[test]
 fn continue_is_the_default_and_imports_the_first_500_frames_as_one_step() {
     let (mut h, _dir) = imported(501);
-    let (layers, steps) = state(&h);
+    let (documents, _, _) = state(&h);
     assert!(asking(&h), "the warning opens");
     h.key_press(Key::Enter);
     h.run_steps(4);
     assert!(!asking(&h), "Enter answers Continue");
-    assert_eq!(state(&h), (layers + 500, steps + 1));
+    let (now, layers, steps) = state(&h);
+    assert_eq!((now, layers), (documents + 1, 500), "a new document holds the first 500 frames");
+    assert_eq!(steps, 0, "with the History of an opened document, its Open state and no step past it");
     assert!(!h.state().ui.status_error, "{}", h.state().ui.status);
 }
 
@@ -122,5 +124,5 @@ fn continue_is_the_default_and_imports_the_first_500_frames_as_one_step() {
 fn footage_within_the_limit_imports_without_a_warning() {
     let (h, _dir) = imported(3);
     assert!(!asking(&h), "no warning for 3 frames");
-    assert_eq!(state(&h).0, 4, "the 3 frames are layers above the background");
+    assert_eq!((state(&h).0, state(&h).1), (2, 3), "the 3 frames are the layers of a new document");
 }

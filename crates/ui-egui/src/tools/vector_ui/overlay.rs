@@ -3,6 +3,7 @@ use craft::draw::ui::EditSubpath;
 use craft::draw::ui::pen::{AnchorsShown, BezierHit, BezierOutput, BezierOverlay, BezierTool, EditPath, HandlesShown, PathMode, PathSelection};
 use craft::keymap::Mods;
 use craft::ui::contract::{Bind, Show as _};
+use craft::ui::runtime::focus::{self, FocusTarget};
 use photocraft_doc::vector::Path;
 use photocraft_doc::{DocId, Document, LayerContent};
 
@@ -10,6 +11,7 @@ use super::path_ops::{MovedPath, active_type_path, edit_path, path_selection_pre
 use crate::PhotocraftApp;
 use crate::direct_select::PathRef;
 use crate::state::Tool;
+use crate::vector_ui::host::LentFocus;
 
 /// What a pass of [`show_paths`] reports: the overlay's output and the path each shown `EditPath`
 /// stands for, in the order they were given. A report names a path by its key (`PathRef::key`);
@@ -158,8 +160,9 @@ fn plan(app: &PhotocraftApp, doc: DocId, mods: Mods, lent: bool) -> (BezierTool,
 
 /// The overlay of `doc` can hide one path's anchors through its selection while keeping its pointer targets. The
 /// Freeform Pen's Escape hides the Work Path's anchors of the active document only: another document's canvas keeps
-/// its own, though its Work Path has the same key.
-fn overlay_selection(app: &PhotocraftApp, doc: DocId, tool: BezierTool) -> PathSelection {
+/// its own, though its Work Path has the same key. `front` is the path in front of the others, the Pen's open draft
+/// aside.
+fn overlay_selection(app: &PhotocraftApp, doc: DocId, tool: BezierTool, front: Option<PathRef>) -> PathSelection {
     let active = app.session.active().is_some_and(|st| st.doc.id == doc);
     if active && tool == BezierTool::Anchors && crate::direct_select::work_anchors_hidden(app) {
         return PathSelection::new(Some(PathRef::Work.key()), Vec::new(), None).shown(Some(Vec::new()));
@@ -168,7 +171,16 @@ fn overlay_selection(app: &PhotocraftApp, doc: DocId, tool: BezierTool) -> PathS
     if app.ui.tool != Tool::ConvertPoint || tool != BezierTool::Convert {
         return selection;
     }
-    let Some(index) = crate::direct_select::escape_hidden_path(app) else { return selection };
+    let Some(index) = crate::direct_select::escape_hidden_path(app) else {
+        // Naming the path with nothing selected on it lets a click on empty canvas hide that path's anchors (#12743).
+        return match front.filter(|_| selection.path.is_none()) {
+            Some(path) => {
+                let hidden = crate::direct_select::shape_anchors_undrawn(app, path);
+                PathSelection::new(Some(path.key()), Vec::new(), None).shown(hidden.then(Vec::new))
+            }
+            None => selection,
+        };
+    };
 
     let saved = PathRef::Saved(index).key();
     // A fresh anchor selection takes precedence. A different path's segment uses the same
@@ -191,9 +203,16 @@ fn overlay_selection(app: &PhotocraftApp, doc: DocId, tool: BezierTool) -> PathS
 /// then told so (`edits::not_shown`).
 pub(crate) fn show_paths(app: &mut PhotocraftApp, ui: &mut egui::Ui, at: egui::Rect, doc: DocId, view: &CanvasView) -> Option<BezierShown> {
     let mods = craft::ui::runtime::pointer::mods(ui.ctx());
-    let lent = app.canvas_tools.vector.path_selection_lent(app, ui.ctx());
+    let active = app.session.active().is_some_and(|st| st.doc.id == doc);
+    let mut lent = app.canvas_tools.vector.path_selection_lent(app, ui.ctx(), active.then_some(view));
+    if active {
+        lent = note_hover_lent(app, ui, view, lent);
+    }
     let (tool, shown) = plan(app, doc, mods, lent);
     if shown.is_empty() {
+        if active {
+            app.canvas_tools.vector.lent_focus = None;
+        }
         crate::direct_select::edits::not_shown(app, doc);
         return None;
     }
@@ -236,7 +255,7 @@ pub(crate) fn show_paths(app: &mut PhotocraftApp, ui: &mut egui::Ui, at: egui::R
         ui.ctx().data_mut(|data| data.insert_temp(held_id, on_handle && pointer.buttons.contains(Buttons::PRIMARY)));
         picked
     } else {
-        overlay_selection(app, doc, tool)
+        overlay_selection(app, doc, tool, refs.iter().rev().copied().find(|r| *r != PathRef::Pen))
     };
     // Given, not bound: the paths come from the document each pass and only an edit's end (`Commit`, `Set`) changes
     // the document, so a drag's own updates are no outside change that cancels it.
@@ -247,6 +266,7 @@ pub(crate) fn show_paths(app: &mut PhotocraftApp, ui: &mut egui::Ui, at: egui::R
         .constrain_path_dragging(app.ui.tool == Tool::DirectSelection && app.ui.tool_options.path_constrain_dragging);
     // The Pen's ⌥ gives the overlay Convert Point's tool too, but ⌥ on a segment is the tool's own (#12742).
     let overlay = overlay.alt_takes_subpath(app.ui.tool == Tool::ConvertPoint);
+    let overlay = overlay.hidden_anchor_move(app.ui.tool == Tool::ConvertPoint);
     // Command temporarily edits with Direct Selection, but the selected tool still decides the cursor. A path being drawn
     // is told apart from a Type Path, which takes no copies either (#27211). A Freeform Pen trace left open at a tool
     // switch is not one the other tools are drawing.
@@ -256,8 +276,69 @@ pub(crate) fn show_paths(app: &mut PhotocraftApp, ui: &mut egui::Ui, at: egui::R
         Some(source) => overlay.cursor_tool(source).drawing(drawing),
         None => overlay,
     };
+    // Focus owed after a lent press goes to the overlay's first stop. With several anchors selected, as that press
+    // leaves them, this pass shows no handles, so the stop is an anchor: on a handle the arrows would move the handle.
+    let first_stop_owed = active && !lent && app.canvas_tools.vector.lent_focus.is_some_and(|owed| owed.part.is_none());
+    let overlay = if first_stop_owed { overlay.handles(HandlesShown::OneAnchor) } else { overlay };
     let output = overlay.show_at(ui, at);
+    if active {
+        keep_lent_focus(app, ui.ctx(), doc, output.edit.response.id, lent);
+    }
     Some(BezierShown { output, refs })
+}
+
+/// Tells [`VectorTools::note_hover_lent`](crate::vector_ui::VectorTools::note_hover_lent) what this pane of the active
+/// document says: whether the pointer is on it (not on a floating window over it), and whether it lends Path Selection
+/// (`lent`) to Direct Selection with no press, unless a direction handle of the overlay has the focus. Returns whether
+/// the overlay lends: a hover lend with a floating window over the pointer does not hold, so the overlay keeps its parts
+/// and the focus of its anchor, as ⌘A and the arrows then need (a press or a drag keeps its lend wherever the pointer
+/// goes).
+fn note_hover_lent(app: &mut PhotocraftApp, ui: &egui::Ui, view: &CanvasView, lent: bool) -> bool {
+    let frame = craft::ui::runtime::pointer::frame(ui.ctx());
+    let over = frame.pos.is_some_and(|pos| view.rect.contains(pos) && ui.ctx().layer_id_at(pos).is_none_or(|top| top == ui.layer_id()));
+    let hover = lent && app.ui.tool == Tool::DirectSelection && app.canvas_tools.vector.path_selection.drag().is_none() && frame.press.is_none();
+    if hover && handle_focused(ui.ctx()) {
+        // A direction handle has the focus: the arrows move it (`PathEdit::MoveHandle`), which the lent nudge, moving the
+        // selected anchors, would not do. The overlay keeps its parts and the key.
+        app.canvas_tools.vector.note_hover_lent(ui.scope_id(), over, false);
+        return false;
+    }
+    app.canvas_tools.vector.note_hover_lent(ui.scope_id(), over, hover);
+    lent && (over || !hover)
+}
+
+/// Whether the focused part is a direction handle of the path overlay (`in_handle` or `out_handle` among its parts).
+fn handle_focused(ctx: &egui::Context) -> bool {
+    focus::focused_rec(ctx).and_then(|rec| rec.stop.part).is_some_and(|part| matches!(part.key.name(), "in_handle" | "out_handle"))
+}
+
+/// Direct Selection's overlay declares no parts while it lends Path Selection (`lent`), so its focused part is dropped,
+/// and with it ⌘A, the arrows and Delete (#13213). Notes that part, and gives the focus back once the lend is over, the
+/// pointer is up and nothing else has taken the keyboard. Run for the active document's `overlay`, after it is shown.
+fn keep_lent_focus(app: &mut PhotocraftApp, ctx: &egui::Context, doc: DocId, overlay: egui::Id, lent: bool) {
+    let tool = app.ui.tool;
+    let owed = &mut app.canvas_tools.vector.lent_focus;
+    if tool != Tool::DirectSelection {
+        *owed = None;
+        return;
+    }
+    if lent {
+        if let Some(part) = focus::focused_rec(ctx).filter(|rec| rec.stop.id == overlay).and_then(|rec| rec.stop.part) {
+            *owed = Some(LentFocus { doc, part: Some((overlay, part)) });
+        }
+        return;
+    }
+    let pointer = craft::ui::runtime::pointer::press_state(ctx);
+    let elsewhere = owed.is_some_and(|owed| owed.doc == doc && owed.part.is_some_and(|(of, _)| of != overlay));
+    if !pointer.buttons.is_empty() || pointer.release.is_some() || elsewhere {
+        return;
+    }
+    if let Some(back) = owed.take()
+        && back.doc == doc
+        && (!focus::has_any(ctx) || focus::document_focused(ctx))
+    {
+        focus::request(ctx, back.part.map_or(FocusTarget::Id(overlay), |(_, part)| FocusTarget::Part(overlay, part)));
+    }
 }
 
 /// What [`show_paths`] would show in the canvas of `doc` with no modifier held, without a pass.
@@ -270,15 +351,15 @@ pub(crate) fn overlay_paths(app: &PhotocraftApp, doc: DocId) -> Vec<(PathRef, Ed
 #[cfg(test)]
 pub(crate) fn overlay_selection_shown(app: &PhotocraftApp, doc: DocId) -> PathSelection {
     let mods = Mods::default();
-    let (tool, _) = plan(app, doc, mods, crate::direct_select::lends_path_selection(app.ui.tool, mods));
-    overlay_selection(app, doc, tool)
+    let (tool, paths) = plan(app, doc, mods, crate::direct_select::lends_path_selection(app.ui.tool, mods));
+    overlay_selection(app, doc, tool, paths.iter().rev().map(|(r, ..)| *r).find(|r| *r != PathRef::Pen))
 }
 
 /// [`overlay_paths`] with `mods` held.
 #[cfg(test)]
 pub(crate) fn overlay_paths_with(app: &PhotocraftApp, doc: DocId, mods: Mods) -> Vec<(PathRef, EditPath, AnchorsShown)> {
     let (tool, mut paths) = plan(app, doc, mods, crate::direct_select::lends_path_selection(app.ui.tool, mods));
-    let selection = overlay_selection(app, doc, tool);
+    let selection = overlay_selection(app, doc, tool, paths.iter().rev().map(|(r, ..)| *r).find(|r| *r != PathRef::Pen));
     for (_, path, anchors) in &mut paths {
         if !path.subpaths.is_empty() && (0..path.subpaths.len()).all(|subpath| !selection.shows(path.key, subpath)) {
             *anchors = AnchorsShown::Hidden;

@@ -227,7 +227,14 @@ pub fn shape_source_path(app: &PhotocraftApp) -> Option<String> {
 /// path is the target path afterwards. A shape layer's path or vector mask (`"layer"`) stays the active
 /// path, so layer targeting is unchanged.
 pub(crate) fn deselect_loaded_path(app: &mut PhotocraftApp, name: &str) {
-    if name == "layer" && !active_path_is_saved(app) {
+    let saved = active_path_is_saved(app);
+    deselect_loaded_target(app, name, saved);
+}
+
+/// [`deselect_loaded_path`] for a caller that knows whether a path called "layer" is the saved one (a confirmed
+/// dialog's `"saved"` field) and not the panel's current selection.
+pub(crate) fn deselect_loaded_target(app: &mut PhotocraftApp, name: &str, saved: bool) {
+    if name == "layer" && !saved {
         return;
     }
     app.ui.selected_path = None;
@@ -792,15 +799,24 @@ pub fn pick_shape_at(doc: &Document, at: [f64; 2], tol: f64) -> Option<photocraf
     pick_shape_among(doc, at, tol, |_| true)
 }
 
-/// The shape Path Selection picks at `at`: with Select: All Layers any shape ([`pick_shape_at`]), with Active Layers
-/// only a shape of a selected layer (#13272).
+/// The shape Path Selection picks at `at`: with Select: All Layers any shape ([`path_selection_shape_at`]), with Active
+/// Layers only a shape of a selected layer (#13272).
 pub(crate) fn path_selection_pick(app: &PhotocraftApp, at: [f64; 2], tol: f64) -> Option<photocraft_doc::LayerId> {
-    let st = app.session.active()?;
     if app.ui.tool_options.path_select_all_layers {
-        return pick_shape_at(&st.doc, at, tol);
+        return path_selection_shape_at(app, at, tol);
     }
+    let st = app.session.active()?;
     let selected = st.selected_layers();
     pick_shape_among(&st.doc, at, tol, |id| selected.contains(&id))
+}
+
+/// The shape under a Path Selection press, whatever the selected layers. With Select: All Layers the tool passes over a
+/// layer with Lock All like a hidden one: a click on it is a click on empty canvas (#13271). Active Layers with a
+/// locked shape, and the other tools that pick shapes, were not measured and still find it.
+pub(crate) fn path_selection_shape_at(app: &PhotocraftApp, at: [f64; 2], tol: f64) -> Option<photocraft_doc::LayerId> {
+    let doc = &app.session.active()?.doc;
+    let skip_locked = app.ui.tool == crate::state::Tool::PathSelection && app.ui.tool_options.path_select_all_layers;
+    pick_shape_among(doc, at, tol, |id| !(skip_locked && doc.layer(id).is_some_and(|l| l.locks.all)))
 }
 
 /// [`pick_shape_at`] among the layers `keep` accepts.
@@ -1352,8 +1368,16 @@ impl craft::ui::canvas::CanvasTool for PathSelectionPass<'_> {
             return false;
         }
         if let craft::ui::canvas::ToolKey::Nudge { direction, mods, .. } = key {
-            let (direction, mods, now) = ([f64::from(direction.x), f64::from(direction.y)], *mods, cx.time);
-            return self.scope.with_app(|app| path_selection_nudge(app, direction, mods, now));
+            let (mods, now) = (*mods, cx.time);
+            let screen = [f64::from(direction.x), f64::from(direction.y)];
+            // The arrow is a screen vector; Direct Selection's nudge moves in document space, so it goes through the
+            // lending canvas's view (a canvas with no view is not turned).
+            let doc = cx.space().map_or(screen, |space| {
+                let v = space.view.unmap_vec(*direction);
+                [v.x, v.y]
+            });
+            // Direct Selection lent this pass to ⌘ over a component keeps its own nudge of the selected anchors.
+            return self.scope.with_app(|app| crate::direct_select::edits::lent_nudge(app, doc, mods, now) || path_selection_nudge(app, screen, mods, now));
         }
         if !matches!(key, craft::ui::canvas::ToolKey::Submit) || cx.mods != craft::keymap::Mods::NONE {
             return false;
@@ -1565,13 +1589,27 @@ pub(super) fn target_pressed_shape(app: &mut PhotocraftApp, at: [f64; 2], tol: f
     if crate::path_components::on_target(app, at, tol) {
         return;
     }
-    if let Some(id) = path_selection_pick(app, at, tol)
-        && let Some(LayerContent::Shape(shape)) = app.session.active().and_then(|st| st.doc.layer(id)).map(|layer| &layer.content)
-        && crate::path_components::lands_on(PathRef::Layer(id.0), &shape.path, at, tol)
-        && crate::direct_select::writable(app, &PathRef::Layer(id.0))
-    {
+    if let Some(id) = pressed_shape(app, at, tol) {
         app.ui.selected_path = None;
         select_picked_layer(app, id);
+    }
+}
+
+/// The shape Path Selection picks at `at` when a component of it is there and it can be edited.
+fn pressed_shape(app: &PhotocraftApp, at: [f64; 2], tol: f64) -> Option<photocraft_doc::LayerId> {
+    let id = path_selection_pick(app, at, tol)?;
+    let LayerContent::Shape(shape) = &app.session.active()?.doc.layer(id)?.content else { return None };
+    let target = PathRef::Layer(id.0);
+    (crate::path_components::lands_on(target, &shape.path, at, tol) && crate::direct_select::writable(app, &target)).then_some(id)
+}
+
+/// Whether a lent Path Selection press at `at` has a component to move: of the path already targeted, else of a shape
+/// there ([`target_pressed_shape`]). A Type Path's component is none, as no drag moves it.
+pub(super) fn lent_press_lands(app: &PhotocraftApp, at: [f64; 2]) -> bool {
+    let tol = crate::path_components::press_tolerance(app);
+    match crate::path_components::target(app) {
+        Some((target, path)) if crate::path_components::lands_on(target, &path, at, tol) => target_path_ref(app).is_some_and(|(moved, _)| moved == target),
+        _ => pressed_shape(app, at, tol).is_some(),
     }
 }
 

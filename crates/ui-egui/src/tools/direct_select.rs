@@ -129,8 +129,16 @@ pub struct DirectSelection {
     /// The path the primary press still down landed on, until a drag begins: its release is a click on that path (#33489).
     #[serde(skip)]
     pub(crate) pressed: Option<PathRef>,
+    /// The overlay that took the Curvature Pen's press on an anchor of a finished path, until it drags or is released:
+    /// a click there is a History step of its own (#12752). Tiled panes each run one, and all see the release.
+    #[serde(skip)]
+    pub(crate) pressed_anchor: Option<egui::Id>,
     #[serde(skip)]
     pub(crate) owner: Option<Owner>,
+    /// A delete with the Delete Anchor Point tool selected the anchor, not the user: the arrow keys leave it until
+    /// the user picks or edits one (#33474).
+    #[serde(skip)]
+    pub(crate) after_delete: bool,
     /// The saved path whose anchors the first Escape hid (#13072): the next Escape deactivates it,
     /// and targeting another path starts at the first Escape again.
     #[serde(skip)]
@@ -148,8 +156,8 @@ pub struct DirectSelection {
     /// until the path's structure changes (#10854).
     #[serde(skip)]
     pub(crate) signature: Option<crate::path_components::SelectionSignature>,
-    /// The components were selected by the Path Selection a shape, pen or anchor tool lends while its keys are held
-    /// ([`lends_path_selection`]): they last for that press only.
+    /// The components were selected by the Path Selection another tool lends while its keys are held
+    /// ([`lends_path_selection`]): they last for that press only, except that Direct Selection keeps their anchors.
     #[serde(skip)]
     pub(crate) lent: bool,
 }
@@ -327,6 +335,32 @@ pub(crate) fn escape_hidden_path(app: &PhotocraftApp) -> Option<usize> {
     }
     let path = app.session.active()?.doc.paths.get(index)?;
     (app.ui.selected_path.as_deref() == Some(path.name.as_str())).then_some(index)
+}
+
+/// Whether `path` is the active shape layer's and Convert Point has not drawn its anchors yet: a first drag from an
+/// anchor moves it (#12743).
+pub(crate) fn shape_anchors_undrawn(app: &PhotocraftApp, path: PathRef) -> bool {
+    let (PathRef::Layer(id), Some(st)) = (path, app.session.active()) else { return false };
+    is_active_shape(app, id) && app.canvas_tools.vector.convert_drawn_shape != Some((st.doc.id, id))
+}
+
+/// Whether layer `id` is the active one, a shape layer and the only layer selected. With several selected the drags
+/// convert each shape (#33381): the overlay can hide the anchors of one path only.
+fn is_active_shape(app: &PhotocraftApp, id: u64) -> bool {
+    app.session.active().is_some_and(|st| {
+        st.active_layer == Some(LayerId(id))
+            && st.selected_layers().len() < 2
+            && st.doc.layer(LayerId(id)).is_some_and(|l| matches!(l.content, LayerContent::Shape(_)))
+    })
+}
+
+/// Forgets the shape whose anchors were drawn once another layer is active, or a tool other than Direct Selection and
+/// Convert Point.
+fn clear_stale_drawn_shape(app: &mut PhotocraftApp) {
+    let active = app.session.active().and_then(|st| Some((st.doc.id, st.active_layer?.0)));
+    if !owns(app.ui.tool) || app.canvas_tools.vector.convert_drawn_shape != active {
+        app.canvas_tools.vector.convert_drawn_shape = None;
+    }
 }
 
 /// The active shape layer while Delete Anchor Point edits its path and its anchors have not been drawn yet: only its
@@ -516,6 +550,7 @@ pub(crate) fn clear_stale_escape(app: &mut PhotocraftApp) {
 /// Clear stale anchors and gestures. True when a gesture was running and is cancelled with them.
 pub(crate) fn cancel_stale(app: &mut PhotocraftApp) -> bool {
     clear_stale_escape(app);
+    clear_stale_drawn_shape(app);
     // A save over the document's own file can move it to a new allocation at the same revision.
     let ds = &mut app.ui.direct_selection;
     for owner in ds.owner.iter_mut().chain(ds.editing.iter_mut()) {
@@ -556,16 +591,24 @@ pub(crate) fn editing(app: &PhotocraftApp) -> bool {
 }
 
 /// Whether a press of `tool` with `mods` held is Path Selection's: a shape tool with ⌘/Ctrl, alone or with ⌥ (#25464),
-/// and a pen or anchor tool with both (#25463; ⌘/Ctrl alone is Direct Selection there). ⇧ or the Mac's Control as well
-/// was not measured, so the press stays the tool's own.
+/// a pen or anchor tool with both (#25463; ⌘/Ctrl alone is Direct Selection there), and Direct Selection with ⌘/Ctrl
+/// alone, on a component only (#13213). ⇧ or the Mac's Control as well was not measured, nor was ⌥ with Direct
+/// Selection, so the press stays the tool's own.
 pub(crate) fn lends_path_selection(tool: Tool, mods: Mods) -> bool {
-    lender(tool) && mods.cmd && (mods.alt || crate::vector_ui::is_shape_tool(tool)) && !mods.shift && !mods.ctrl
+    let alt = match tool {
+        Tool::DirectSelection => !mods.alt,
+        _ => mods.alt || crate::vector_ui::is_shape_tool(tool),
+    };
+    lender(tool) && mods.cmd && alt && !mods.shift && !mods.ctrl
 }
 
-/// Whether `tool` can lend Path Selection ([`lends_path_selection`]): the shape, pen and anchor tools.
+/// Whether `tool` can lend Path Selection ([`lends_path_selection`]): Direct Selection, the shape, pen and anchor tools.
 pub(crate) fn lender(tool: Tool) -> bool {
     crate::vector_ui::is_shape_tool(tool)
-        || matches!(tool, Tool::Pen | Tool::FreeformPen | Tool::CurvaturePen | Tool::AddAnchorPoint | Tool::DeleteAnchorPoint | Tool::ConvertPoint)
+        || matches!(
+            tool,
+            Tool::DirectSelection | Tool::Pen | Tool::FreeformPen | Tool::CurvaturePen | Tool::AddAnchorPoint | Tool::DeleteAnchorPoint | Tool::ConvertPoint
+        )
 }
 
 /// The overlay's path tool for `tool` with `mods` held. ⌘/Ctrl makes the Freeform Pen Direct
@@ -639,7 +682,10 @@ pub(crate) fn selection(app: &PhotocraftApp, bezier: BezierTool) -> PathSelectio
     if app.ui.tool == Tool::PathSelection && bezier == BezierTool::Direct {
         return PathSelection::new(target, Vec::new(), None).shown(ds.shown.clone());
     }
-    PathSelection::new(target, ds.anchors.iter().map(knot).collect(), ds.segment.as_ref().map(knot)).shown(ds.shown.clone())
+    // The anchors a Convert Point click hid (#12743) are drawn for Direct Selection, the tool or its ⌘.
+    let hidden_by_convert = bezier == BezierTool::Direct && owns(app.ui.tool);
+    let shown = ds.shown.clone().filter(|shown| !(hidden_by_convert && shown.is_empty()));
+    PathSelection::new(target, ds.anchors.iter().map(knot).collect(), ds.segment.as_ref().map(knot)).shown(shown)
 }
 
 /// The paths the overlay edits with `bezier`, back to front, and their refs in the same order. A
@@ -882,6 +928,9 @@ fn targeted(app: &PhotocraftApp) -> Vec<(PathRef, Path)> {
 mod tests;
 
 #[cfg(test)]
+mod ctrl_path_selection_tests;
+
+#[cfg(test)]
 mod nudge_history_tests;
 
 #[cfg(test)]
@@ -907,6 +956,9 @@ mod convert_point_escape_tests;
 
 #[cfg(test)]
 mod convert_point_drag_segment_tests;
+
+#[cfg(test)]
+mod convert_point_hidden_anchor_tests;
 
 #[cfg(test)]
 mod convert_point_alt_segment_tests;
